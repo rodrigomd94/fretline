@@ -1,0 +1,269 @@
+mod audio;
+mod browser;
+mod calibrate;
+mod game;
+mod guitar;
+mod input;
+mod midi;
+mod preview;
+mod settings;
+
+use std::{collections::BTreeMap, env, fs, io, path::Path, process::ExitCode};
+
+const DIFFICULTIES: [&str; 4] = ["EasySingle", "MediumSingle", "HardSingle", "ExpertSingle"];
+
+fn config_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|p| p.join("fretline"))
+}
+
+#[derive(Default)]
+struct Metadata {
+    name: Option<String>,
+    artist: Option<String>,
+}
+
+impl Metadata {
+    fn field(&mut self, key: &str, value: &str) {
+        let value = value.trim_matches('"');
+        if !value.is_empty() {
+            if key.eq_ignore_ascii_case("name") {
+                self.name = Some(value.into());
+            } else if key.eq_ignore_ascii_case("artist") {
+                self.artist = Some(value.into());
+            }
+        }
+    }
+}
+
+// Both formats use [sections] and key = value; chart braces are not fields.
+fn fields(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    let mut section = "";
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(move |line| {
+            let line = line.trim();
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header;
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            Some((section, key.trim(), value.trim()))
+        })
+}
+
+// One lane mask per tick, so a chord is one hit for both inspection and display.
+#[derive(Default)]
+struct Gem {
+    mask: u8,
+    lengths: [u64; 8],
+    forced: bool,
+    forced_hopo: Option<bool>,
+    tap: bool,
+}
+type Track = BTreeMap<u64, Gem>;
+
+fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
+    let mut meta = Metadata::default();
+    let mut hits = [const { Track::new() }; 4];
+    for (section, key, value) in fields(text) {
+        if section == "Song" {
+            meta.field(key, value);
+        } else if let Some(i) = DIFFICULTIES.iter().position(|d| *d == section) {
+            let mut event = value.split_whitespace();
+            // Frets 0–4 and open notes (7) are playable; forced/tap markers aren't.
+            if event.next() == Some("N")
+                && let Some(lane @ 0..=7) = event.next().and_then(|s| s.parse::<u8>().ok())
+                && let Ok(tick) = key.parse()
+                && let Some(length) = event.next().and_then(|s| s.parse().ok())
+            {
+                let gem = hits[i].entry(tick).or_default();
+                match lane {
+                    5 => gem.forced = true,
+                    6 => gem.tap = true,
+                    _ => {
+                        gem.mask |= 1 << lane;
+                        gem.lengths[lane as usize] = length;
+                    }
+                }
+            }
+        }
+    }
+    for track in &mut hits {
+        track.retain(|_, gem| gem.mask != 0);
+    }
+    (meta, hits)
+}
+
+struct Timing {
+    resolution: u32,
+    offset: f64,
+    // Seconds per quarter note at each tempo change; always starts at tick 0.
+    tempos: BTreeMap<u64, f64>,
+}
+
+struct Chart {
+    meta: Metadata,
+    tracks: [Track; 4],
+    timing: Timing,
+}
+
+fn load_chart(dir: &Path) -> Result<Chart, String> {
+    if dir.join("notes.chart").is_file() {
+        let text =
+            fs::read_to_string(dir.join("notes.chart")).map_err(|e| format!("notes.chart: {e}"))?;
+        let (meta, tracks) = chart_summary(&text);
+        Ok(Chart {
+            meta,
+            tracks,
+            timing: preview::chart_timing(&text)?,
+        })
+    } else {
+        let bytes = fs::read(dir.join("notes.mid")).map_err(|e| format!("notes.mid: {e}"))?;
+        midi::parse(&bytes)
+    }
+}
+
+fn inspect(dir: &Path) -> Result<(), String> {
+    let Chart {
+        mut meta,
+        tracks: hits,
+        ..
+    } = load_chart(dir)?;
+    let ini = dir.join("song.ini");
+    match fs::read_to_string(&ini) {
+        Ok(text) => {
+            for (section, key, value) in fields(&text) {
+                if section.eq_ignore_ascii_case("song") {
+                    meta.field(key, value);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", ini.display())),
+    }
+    let mut audio = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_file()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && ["ogg", "opus", "mp3", "wav", "flac"]
+                .iter()
+                .any(|s| ext.eq_ignore_ascii_case(s))
+        {
+            audio.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    audio.sort();
+    println!("Title: {}", meta.name.as_deref().unwrap_or("(unknown)"));
+    println!("Artist: {}", meta.artist.as_deref().unwrap_or("(unknown)"));
+    if hits.iter().all(Track::is_empty) {
+        println!("Guitar: no five-fret lead notes found");
+    }
+    for (section, ticks) in DIFFICULTIES.iter().zip(hits) {
+        if !ticks.is_empty() {
+            println!(
+                "Guitar ({}): {} notes",
+                section.trim_end_matches("Single"),
+                ticks.len()
+            );
+        }
+    }
+    println!(
+        "Audio files: {}",
+        if audio.is_empty() {
+            "(none found)".into()
+        } else {
+            audio.join(", ")
+        }
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Riff {
+    start: f64,
+    end: f64,
+    passes: u32,
+}
+
+fn options(args: &[String]) -> Result<(Option<&str>, Option<Riff>), String> {
+    let (level, rest) = match args.split_first() {
+        Some((s, rest)) if !s.starts_with('-') => (Some(s.as_str()), rest),
+        _ => (None, args),
+    };
+    if rest.is_empty() {
+        return Ok((level, None));
+    }
+    if !(rest.len() == 3 || rest.len() == 4) || rest[0] != "--loop" {
+        return Err("expected [difficulty] [--loop START END [PASSES]]".into());
+    }
+    let seconds = |s: &str| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or("expected nonnegative seconds")
+    };
+    let start = seconds(&rest[1])?;
+    let end = seconds(&rest[2])?;
+    if end <= start {
+        return Err("loop end must be after start".into());
+    }
+    let passes = rest
+        .get(3)
+        .map_or(Ok(3), |s| s.parse::<u32>())
+        .map_err(|_| "invalid pass count")?;
+    if passes == 0 {
+        return Err("loop needs at least one pass".into());
+    }
+    Ok((level, Some(Riff { start, end, passes })))
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let result = match (args.next(), args.next()) {
+        (Some(cmd), None) if cmd == "calibrate" => calibrate::run(),
+        (Some(cmd), dir) if cmd == "browse" && args.len() == 0 => {
+            browser::run(dir.as_deref().map(Path::new))
+        }
+        (Some(cmd), Some(dir)) if cmd == "inspect" && args.len() == 0 => inspect(Path::new(&dir)),
+        (Some(cmd), Some(dir)) if cmd == "preview" || cmd == "play" => {
+            let opts: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            options(&opts)
+                .and_then(|(level, riff)| preview::run(Path::new(&dir), cmd == "play", level, riff))
+        }
+        _ => {
+            eprintln!(
+                "Usage: fretline calibrate | fretline browse [library-folder] | fretline inspect <song-folder> | fretline <preview|play> <song-folder> [difficulty] [--loop START END [PASSES]]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fretline: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_chords_once_and_ignores_markers_and_other_instruments() {
+        let (meta, hits) = chart_summary(
+            "\u{feff}[Song]\r\n{\r\n Name = \"Example\"\r\n}\r\n\
+             [ExpertSingle]\n0 = N 1 0\n0 = N 4 0\n10 = N 5 0\n12 = N 6 0\n\
+             20 = N 7 100\n30 = S 2 10\n[HardDoubleBass]\n0 = N 0 0",
+        );
+        assert_eq!(meta.name.as_deref(), Some("Example"));
+        assert_eq!(hits.map(|h| h.len()), [0, 0, 0, 2]);
+    }
+}
