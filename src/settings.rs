@@ -1,3 +1,4 @@
+use crate::game::Mode;
 use crate::input::Inputs;
 use crossterm::event::KeyCode;
 use std::{
@@ -34,6 +35,52 @@ fn save_fps(value: u16) -> Result<(), String> {
     let root = crate::config_dir().ok_or("No user config directory")?;
     fs::create_dir_all(&root)
         .and_then(|()| fs::write(root.join("fps"), value.to_string()))
+        .map_err(|e| e.to_string())
+}
+
+pub fn mode() -> Result<Mode, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(Mode::Standard);
+    };
+    match fs::read_to_string(root.join("game_mode")) {
+        Ok(s) => match s.trim() {
+            "Accuracy" => Ok(Mode::Accuracy),
+            "Standard" => Ok(Mode::Standard),
+            _ => Err("Unknown saved game mode".into()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Mode::Standard),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn toggle_mode() -> Result<(), String> {
+    let next = match mode()? {
+        Mode::Standard => Mode::Accuracy,
+        Mode::Accuracy => Mode::Standard,
+    };
+    let dir = crate::config_dir().ok_or("No config directory")?;
+    fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(dir.join("game_mode"), next.name()))
+        .map_err(|e| e.to_string())
+}
+
+pub fn fail_enabled() -> Result<bool, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(false);
+    };
+    match fs::read_to_string(root.join("song_failure")) {
+        Ok(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid saved song failure setting".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn toggle_failure() -> Result<(), String> {
+    let enabled = !fail_enabled()?;
+    let root = crate::config_dir().ok_or("No config directory")?;
+    fs::create_dir_all(&root)
+        .and_then(|()| fs::write(root.join("song_failure"), enabled.to_string()))
         .map_err(|e| e.to_string())
 }
 
@@ -171,6 +218,11 @@ pub fn menu(inputs: &mut Inputs) -> Result<(), String> {
                 refresh.as_str(),
                 "Calibrate audio timing",
                 "Controller mappings",
+                &format!("Game mode: {}", mode()?.name()),
+                &format!(
+                    "Fail on empty rock meter: {}",
+                    if fail_enabled()? { "ON" } else { "OFF" }
+                ),
                 "Back to library",
             ]
             .iter()
@@ -201,8 +253,8 @@ pub fn menu(inputs: &mut Inputs) -> Result<(), String> {
         }
         for k in actions.into_iter().chain(keys) {
             match k {
-                KeyCode::Up => row = (row + 3) % 4,
-                KeyCode::Down => row = (row + 1) % 4,
+                KeyCode::Up => row = (row + 5) % 6,
+                KeyCode::Down => row = (row + 1) % 6,
                 KeyCode::Esc | KeyCode::F(2) => return Ok(()),
                 KeyCode::Enter => match row {
                     0 => {
@@ -221,6 +273,14 @@ pub fn menu(inputs: &mut Inputs) -> Result<(), String> {
                     }
                     2 => {
                         status = controller_menu(inputs)?;
+                    }
+                    3 => {
+                        toggle_mode()?;
+                        status = "Game mode saved.".into();
+                    }
+                    4 => {
+                        toggle_failure()?;
+                        status = "Song failure setting saved.".into();
                     }
                     _ => return Ok(()),
                 },

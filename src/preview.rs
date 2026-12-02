@@ -8,8 +8,9 @@ use std::{
 
 use crate::{
     DIFFICULTIES, Timing, Track, fields,
-    game::{Game, Kind, Note},
+    game::{Game, Kind, Mode, Note},
     input::Inputs,
+    results::ResultCard,
 };
 
 // BPM values are stored in thousandths; convert once, not once per frame.
@@ -89,6 +90,22 @@ pub(crate) fn timeline(timing: &Timing, track: &Track) -> Vec<Note> {
             let ends = gem
                 .lengths
                 .map(|n| (n > 0).then(|| time(tick.saturating_add(n))));
+            let mut sustain_tempo = Vec::new();
+            let len = *gem.lengths.iter().max().unwrap();
+            if len > 0 {
+                let idx = tempos.partition_point(|&(t, _, _)| t <= tick);
+                sustain_tempo.push((at, 0., tempos[idx - 1].2 * f64::from(resolution)));
+                for &(t, s, step) in tempos[idx..]
+                    .iter()
+                    .take_while(|&&(t, _, _)| t < tick.saturating_add(len))
+                {
+                    sustain_tempo.push((
+                        s,
+                        (t - tick) as f64 / f64::from(resolution),
+                        step * f64::from(resolution),
+                    ));
+                }
+            }
             latest = ends
                 .iter()
                 .flatten()
@@ -98,7 +115,9 @@ pub(crate) fn timeline(timing: &Timing, track: &Track) -> Vec<Note> {
                 at,
                 mask: gem.mask,
                 kind,
+                star: gem.star,
                 ends,
+                sustain_tempo,
                 visible_until: latest,
             }
         })
@@ -189,12 +208,25 @@ fn fret_names(mask: u8) -> String {
         .join("+")
 }
 
+// Fill only the note head, never the gap between lanes. Keep the shape as
+// a second cue so a phrase still reads correctly with NO_COLOR.
+const STAR_HEAD_INK: &str = "\x1b[1;97;44m";
+// Darker than phrase tiles so lane/technique cues survive activation.
+const POWER_ROAD: &str = "\x1b[48;5;17m";
+const POWER_RAIL: &str = "\x1b[1;94m";
+fn phrase_ink(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Hopo => "\x1b[1;94m", // outline on the terminal background, not a solid tile
+        Kind::Strum | Kind::Tap => STAR_HEAD_INK,
+    }
+}
+
 fn frame(
     out: &mut impl Write,
     notes: &[Note],
     now: f64,
     difficulty: &str,
-    player: Option<(&Game, u8, &str, u8)>,
+    player: Option<(&Game, u8, &str, Option<u8>)>,
     view: HighwayView,
 ) -> io::Result<()> {
     let HighwayView {
@@ -205,14 +237,14 @@ fn frame(
     } = view;
     // The board itself is 22 cells wide and begins after the four-cell target arrow.
     let pad = (columns.saturating_sub(22) / 2).saturating_sub(4);
-    let side = player.is_some() && columns >= 76;
+    let side = player.is_some() && columns >= 82 && (height == 0 || height >= 21);
     let reserved = if player.is_none() {
         5
     } else if side {
         7
     } else {
-        9
-    };
+        10
+    } + usize::from(player.is_some_and(|(g, _, _, _)| g.mode == Mode::Standard));
     let count = if height == 0 {
         ROWS
     } else {
@@ -220,6 +252,7 @@ fn frame(
     };
     let seconds_per_row = 1. / f64::from(rows_per_second);
     let mut rows = vec![(0u8, Kind::Strum); count];
+    let mut stars = vec![false; count];
     let mut tails = vec![0u8; count];
     let mut live = vec![0u8; count];
     let mut bent = vec![0u8; count];
@@ -238,6 +271,9 @@ fn frame(
         }
         if row >= 0 {
             rows[row as usize] = (n.mask, n.kind);
+            stars[row as usize] = n.star.is_some_and(|(id, _)| {
+                player.is_none_or(|(g, _, _, _)| g.mode == Mode::Standard && g.power.intact(id))
+            });
         }
         for (lane, end) in n.ends.iter().enumerate() {
             if let Some(end) = end {
@@ -250,7 +286,9 @@ fn frame(
                     if good {
                         live[i] |= 1 << lane;
                         if n.at <= now
-                            && player.is_some_and(|(g, _, _, w)| w > 10 && g.holding(index, lane))
+                            && player.is_some_and(|(g, _, _, w)| {
+                                w.unwrap_or(0) > 10 && g.holding(index, lane)
+                            })
                         {
                             bent[i] |= 1 << lane;
                         }
@@ -264,7 +302,18 @@ fn frame(
         out,
         "\x1b[HFRETLINE  /  {mode}  /  {difficulty}   {now:7.2}s\x1b[K"
     )?;
-    writeln!(out, "{:pad$}    ╭─G───R───Y───B───O──╮\x1b[K", "")?;
+    let blue =
+        color && player.is_some_and(|(g, _, _, _)| g.mode == Mode::Standard && g.power.active());
+    let (road, rail, reset) = if blue {
+        (POWER_ROAD, POWER_RAIL, "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+    writeln!(
+        out,
+        "{:pad$}    {rail}╭─G───R───Y───B───O──╮{reset}\x1b[K",
+        ""
+    )?;
     let held = player.map_or(0, |(_, held, _, _)| held);
     for (i, (mask, kind)) in rows.into_iter().enumerate().rev() {
         if let Some((game, _, _, _)) = player.filter(|_| side) {
@@ -272,18 +321,32 @@ fn frame(
         } else {
             write!(out, "{:pad$}", "")?;
         }
-        write!(out, "{}", if i == 0 { " ==▶ " } else { "    │" })?;
+        if i == 0 {
+            write!(out, " {rail}==▶ {reset}{road}")?;
+        } else {
+            write!(out, "    {rail}│{reset}{road}")?;
+        }
         if mask & 128 != 0 {
             if color {
-                write!(out, "\x1b[1;95m")?;
+                out.write_all(
+                    if stars[i] {
+                        phrase_ink(kind)
+                    } else {
+                        "\x1b[1;95m"
+                    }
+                    .as_bytes(),
+                )?;
             }
             write!(
                 out,
                 "{}",
-                match kind {
-                    Kind::Strum => "━━━━━━━━━━━━━━━━━━━━",
-                    Kind::Hopo => "━━━━━━━━━◀▶━━━━━━━━━",
-                    Kind::Tap => "━━━━━━━━━✦✦━━━━━━━━━",
+                match (kind, stars[i]) {
+                    (Kind::Strum, false) => "━━━━━━━━━━━━━━━━━━━━",
+                    (Kind::Hopo, false) => "━━━━━━━━━◀▶━━━━━━━━━",
+                    (Kind::Tap, false) => "━━━━━━━━━✦✦━━━━━━━━━",
+                    (Kind::Strum, true) => "━━━━━━━━━★━━━━━━━━━━",
+                    (Kind::Hopo, true) => "────────⋆◇⋆─────────",
+                    (Kind::Tap, true) => "━━━━━━━━✦★✦━━━━━━━━━",
                 }
             )?;
             if color {
@@ -301,12 +364,43 @@ fn frame(
             .enumerate()
             {
                 let bit = 1 << lane;
+                // Keep approaching heads and sustained lanes legible, even during a flash.
+                if i == 0
+                    && mask & bit == 0
+                    && tails[i] & (bit | 128) == 0
+                    && let Some((hit, bright)) =
+                        player.and_then(|(g, _, _, _)| g.fret_flash(lane, now))
+                {
+                    if color {
+                        if hit {
+                            write!(out, "\x1b[{ink}m")?;
+                        } else {
+                            write!(out, "\x1b[1;91m")?;
+                        }
+                    }
+                    write!(
+                        out,
+                        "{}",
+                        match (hit, bright) {
+                            (true, true) => "[__]",
+                            (true, false) => "[_] ",
+                            (false, true) => "╳╳╳ ",
+                            (false, false) => " ×  ",
+                        }
+                    )?;
+                    if color {
+                        write!(out, "\x1b[0m{road}")?;
+                    }
+                    continue;
+                }
                 if i != 0 && (mask | tails[i]) & (bit | 128) == 0 {
                     write!(out, "    ")?;
                     continue;
                 }
                 if color {
-                    if mask & bit != 0 {
+                    if mask & bit != 0 && stars[i] {
+                        out.write_all(phrase_ink(kind).as_bytes())?;
+                    } else if mask & bit != 0 {
                         write!(out, "\x1b[1;{ink}m")?;
                     } else if tails[i] & (bit | 128) != 0 && live[i] & (bit | 128) == 0 {
                         write!(out, "\x1b[90m")?;
@@ -319,10 +413,21 @@ fn frame(
                     }
                 }
                 if mask & bit != 0 {
-                    match kind {
-                        Kind::Strum => write!(out, "▄▄▄ ")?,
-                        Kind::Hopo => write!(out, "◀◆▶ ")?,
-                        Kind::Tap => write!(out, "✦✦✦ ")?,
+                    let head = match (kind, stars[i]) {
+                        (Kind::Strum, false) => "▄▄▄ ",
+                        (Kind::Hopo, false) => "◀◆▶ ",
+                        (Kind::Tap, false) => "✦✦✦ ",
+                        (Kind::Strum, true) => "▄★▄",
+                        (Kind::Hopo, true) => "⋆◇⋆",
+                        (Kind::Tap, true) => "✦★✦",
+                    };
+                    write!(out, "{head}")?;
+                    if stars[i] {
+                        if color {
+                            write!(out, "\x1b[0m{road}")?;
+                        }
+                        write!(out, " ")?;
+                        continue;
                     }
                 } else if tails[i] & (bit | 128) != 0 {
                     write!(
@@ -331,7 +436,15 @@ fn frame(
                         if live[i] & (bit | 128) == 0 {
                             " ┆  "
                         } else if bent[i] & (bit | 128) != 0 {
-                            if i % 2 == 0 { " ╱  " } else { " ╲  " }
+                            let depth = player.and_then(|(_, _, _, w)| w).unwrap_or(0);
+                            let phase = (i + (now.max(0.) * 8.) as usize) % 4;
+                            match (phase, depth > 50) {
+                                (0, true) => "╱   ",
+                                (2, true) => "  ╲ ",
+                                (0, _) => " ╱  ",
+                                (2, _) => " ╲  ",
+                                _ => " ┃  ",
+                            }
                         } else {
                             " ┃  "
                         }
@@ -342,32 +455,81 @@ fn frame(
                     write!(out, "[_] ")?;
                 }
                 if color {
-                    write!(out, "\x1b[0m")?;
+                    write!(out, "\x1b[0m{road}")?;
                 }
             }
         }
+        write!(out, "{reset}{rail}")?;
         if i == 0 {
             write!(out, "◀ HIT LINE")?;
         } else {
             write!(out, "│")?;
         }
-        writeln!(out, "\x1b[K")?;
+        writeln!(out, "{reset}\x1b[K")?;
     }
     if let Some((g, _, hint, whammy)) = player {
+        if g.mode == Mode::Standard {
+            star_meter(out, g, now, columns, color)?;
+        }
         write!(out, "{:pad$}", "")?;
         feedback_rail(out, g, now, color)?;
         if !side {
+            let rock = g.rock.percent();
+            let filled = usize::from(rock).div_ceil(10);
+            let (state, ink) = match rock {
+                0..=25 => ("DANGER", 91),
+                26..=59 => ("Steady", 93),
+                _ => ("Strong", 92),
+            };
+            if color {
+                write!(out, "\x1b[{ink}m")?;
+            }
+            write!(
+                out,
+                "ROCK [{}{}] {rock:3}%  {state}",
+                "█".repeat(filled),
+                "─".repeat(10 - filled)
+            )?;
+            if !g.fail_enabled || g.practice {
+                write!(out, " · No fail")?;
+            }
+            if color {
+                write!(out, "\x1b[0m")?;
+            }
+            writeln!(out, "\x1b[K")?;
+        }
+        if !side && g.mode == Mode::Accuracy {
             writeln!(
                 out,
-                "SCORE {:>7}   ×{}   COMBO {}   BEST {}\x1b[K",
+                "TIMING {:6.2}%   SCORE {}   BEST {}\x1b[K",
+                g.timing_percent(),
                 g.score,
+                g.best_combo
+            )?;
+        } else if !side {
+            writeln!(
+                out,
+                "SCORE {:>7}   {}×{}{}   COMBO {}   BEST {}\x1b[K",
+                g.score,
+                if color {
+                    tier_color(g.multiplier())
+                } else {
+                    ""
+                },
                 g.multiplier(),
+                if color { "\x1b[0m" } else { "" },
                 g.streak,
                 g.best_combo
             )?;
         }
-        if whammy > 4 {
-            writeln!(out, "Whammy {whammy:3}%  {hint}\x1b[K")?;
+        if let Some(w) = whammy {
+            let bars = usize::from(w).div_ceil(10);
+            writeln!(
+                out,
+                "Whammy [{}{}] {w:3}%  {hint}\x1b[K",
+                "█".repeat(bars),
+                "─".repeat(10 - bars)
+            )?;
         } else {
             writeln!(out, "{hint}\x1b[K")?;
         }
@@ -403,7 +565,79 @@ struct HighwayView {
     height: usize,
 }
 
+// Each section is one phrase; the double divider is the activation threshold.
+fn star_meter(
+    out: &mut impl Write,
+    g: &Game,
+    now: f64,
+    columns: usize,
+    color: bool,
+) -> io::Result<()> {
+    let amount = g.power.percent();
+    let (ink, state) = if g.power.active() {
+        (96, "ACTIVE")
+    } else if g.power.ready() {
+        (93, "READY")
+    } else {
+        (36, "Charging")
+    };
+    // Align the 21-cell gauge with the highway if the full label and state fit.
+    let pad = (columns.saturating_sub(21) / 2).saturating_sub(11);
+    write!(out, "{:pad$}STAR POWER ", "")?;
+    if color {
+        write!(out, "\x1b[1;{ink}m")?;
+    }
+    let section = if (1..48).contains(&columns) { 1 } else { 4 };
+    let filled = usize::from(amount) * 4 * section / 100;
+    // Sweep just the last quarter of the filled gauge. No extra HUD line,
+    // and READY/ACTIVE stays readable even when a new phrase is collected.
+    let spark = g
+        .power
+        .collect_progress(now)
+        .filter(|_| filled > 0)
+        .map(|p| {
+            let span = section.min(filled);
+            filled - span + (p * span as f64) as usize
+        });
+    write!(out, "[")?;
+    for i in 0..4 * section {
+        if i > 0 && i % section == 0 {
+            write!(out, "{}", if i == 2 * section { "║" } else { "│" })?;
+        }
+        if Some(i) == spark {
+            if color {
+                write!(out, "\x1b[1;97m")?;
+            }
+            write!(out, "✦")?;
+            if color {
+                write!(out, "\x1b[1;{ink}m")?;
+            }
+        } else {
+            write!(out, "{}", if i < filled { "█" } else { "·" })?;
+        }
+    }
+    write!(out, "] {amount:3}% {state}")?;
+    if g.power.active() {
+        write!(out, " ×{}", g.multiplier())?;
+    }
+    if color {
+        write!(out, "\x1b[0m")?;
+    }
+    if g.power.ready() && columns >= 82 {
+        write!(out, " · Enter / SP")?;
+    }
+    writeln!(out, "\x1b[K")
+}
+
 // A fixed-width instrument panel, separated from the highway by a gutter.
+fn tier_color(mult: u64) -> &'static str {
+    match mult {
+        1 => "\x1b[1;97m",
+        2 => "\x1b[1;96m",
+        3 => "\x1b[1;93m",
+        _ => "\x1b[1;95m",
+    }
+}
 fn score_panel_row(
     out: &mut impl Write,
     g: &Game,
@@ -412,16 +646,16 @@ fn score_panel_row(
     color: bool,
 ) -> io::Result<()> {
     let text = match row {
+        0 if g.practice || !g.fail_enabled => "  No fail".to_string(),
+        1 if g.mode == Mode::Accuracy => "╭─ ACCURACY ──────╮".to_owned(),
+        4 if g.mode == Mode::Accuracy => format!("│ {:>11.2}%    │", g.timing_percent()),
+        5 if g.mode == Mode::Accuracy => format!("│ Combo {:>9}  │", g.streak),
         1 => "╭─ SCORE ─────────╮".to_owned(),
         2 => format!("│ {:>15} │", g.score),
         3 => "├─────────────────┤".into(),
-        4 => format!("│ ×{}    {:>4} combo │", g.multiplier(), g.streak),
+        4 => format!("│  ×{}   {:>4} combo │", g.multiplier(), g.streak),
         5 => {
-            let fill = if g.multiplier() == 4 {
-                10
-            } else {
-                g.streak % 10
-            };
+            let fill = if g.streak >= 30 { 10 } else { g.streak % 10 };
             format!("│   {}{}    │", "━".repeat(fill), "┄".repeat(10 - fill))
         }
         6 => format!("│ Best {:>10}  │", g.best_combo),
@@ -432,11 +666,46 @@ fn score_panel_row(
         12 => format!("  Dropped  {}", g.dropped),
         _ => String::new(),
     };
-    let gutter = pad.saturating_sub(20);
-    let width = pad - gutter;
+    let gutter = pad.saturating_sub(26);
+    let width = pad - gutter - 6;
     write!(out, "{:gutter$}", "")?;
+    let rock = g.rock.percent();
+    let ink = match rock {
+        0..=25 => 91,
+        26..=59 => 93,
+        _ => 92,
+    };
+    if color {
+        write!(out, "\x1b[{ink}m")?;
+    }
+    match row {
+        0 => write!(out, " ROCK ")?,
+        1..=10 => write!(
+            out,
+            " │{}│  ",
+            if 11 - row <= usize::from(rock).div_ceil(10) {
+                "█"
+            } else {
+                " "
+            }
+        )?,
+        11 => write!(out, "{rock:>3}%  ")?,
+        12 if rock <= 25 => write!(out, " LOW! ")?,
+        _ => write!(out, "      ")?,
+    }
+    if color {
+        write!(out, "\x1b[0m")?;
+    }
     if color && matches!(row, 2 | 4 | 5) {
-        write!(out, "\x1b[1;96m")?;
+        write!(
+            out,
+            "{}",
+            if g.mode == Mode::Standard && row != 2 {
+                tier_color(g.multiplier())
+            } else {
+                "\x1b[1;96m"
+            }
+        )?;
     }
     write!(out, "{text:<width$.width$}")?;
     if color && matches!(row, 2 | 4 | 5) {
@@ -565,21 +834,32 @@ pub fn run(
         .then(Inputs::connect)
         .transpose()
         .map_err(|e| e.to_string())?;
+    if riff.is_none()
+        && let Some(input) = &mut guitar
+    {
+        full_session(dir, &audio, &notes, difficulty, input, false)?;
+        return Ok(());
+    }
     for pass in 1..=riff.map_or(1, |r| r.passes) {
         let heading = riff.map_or_else(
             || difficulty.to_owned(),
             |r| format!("{difficulty}   LOOP {pass}/{}", r.passes),
         );
-        if play_pass(&audio, &notes, &heading, guitar.as_mut(), riff, false)?.is_none() {
+        if play_pass(
+            &audio,
+            &notes,
+            &heading,
+            guitar.as_mut(),
+            riff,
+            false,
+            crate::settings::mode()?,
+        )?
+        .is_none()
+        {
             break;
         }
     }
     Ok(())
-}
-
-pub struct ResultCard {
-    pub points: u64,
-    pub best: usize,
 }
 
 pub fn play_selected(
@@ -593,18 +873,41 @@ pub fn play_selected(
     }
     let notes = calibrated_timeline(timing, &tracks[level])?;
     let audio = crate::audio::SongAudio::discover(dir)?;
-    play_pass(
+    full_session(
+        dir,
         &audio,
         &notes,
         DIFFICULTIES[level].trim_end_matches("Single"),
-        Some(guitar),
-        None,
+        guitar,
         true,
     )
 }
 
+fn full_session(
+    dir: &Path,
+    audio: &crate::audio::SongAudio,
+    notes: &[Note],
+    difficulty: &str,
+    guitar: &mut Inputs,
+    library: bool,
+) -> Result<Option<ResultCard>, String> {
+    let mode = crate::settings::mode()?;
+    let key = crate::results::key(dir, difficulty, mode).map_err(|e| e.to_string())?;
+    let heading = format!("{difficulty} · {}", mode.name());
+    loop {
+        let Some(card) = play_pass(audio, notes, &heading, Some(guitar), None, library, mode)?
+        else {
+            return Ok(None);
+        };
+        if !crate::results::screen(guitar, &card, &key, difficulty, library)? {
+            return Ok(Some(card));
+        }
+    }
+}
+
 enum Stop {
     Finished,
+    Failed,
     Paused(f64),
     Quit,
 }
@@ -623,12 +926,16 @@ fn play_pass(
     mut guitar: Option<&mut Inputs>,
     riff: Option<crate::Riff>,
     library: bool,
+    mode: Mode,
 ) -> Result<Option<ResultCard>, String> {
     let begin = riff.map_or(0., |r| r.start);
     let end = riff.map(|r| r.end);
     let mut song_at = begin;
     let mut game = Game::default();
+    game.mode = mode;
     game.practice = riff.is_some();
+    game.fail_enabled = guitar.is_some() && !game.practice && crate::settings::fail_enabled()?;
+    let mut practiced = riff.is_some();
     if let Some(g) = &mut guitar {
         g.clear_keys();
     }
@@ -662,7 +969,7 @@ fn play_pass(
         };
         match result {
             Stop::Quit => return Ok(None),
-            Stop::Finished => {
+            Stop::Finished | Stop::Failed => {
                 if let Some(d) = &mut practice {
                     if d.pass < 3 {
                         d.pass += 1;
@@ -675,6 +982,12 @@ fn play_pass(
                     }
                 } else {
                     return Ok(Some(ResultCard {
+                        mode: game.mode,
+                        hits: game.hits,
+                        misses: game.misses,
+                        timing: game.timing_percent(),
+                        failed: game.failed(),
+                        eligible: !practiced && !game.failed(),
                         points: game.score,
                         best: game.best_combo,
                     }));
@@ -697,6 +1010,7 @@ fn play_pass(
                     Choice::Song => practice = None,
                     Choice::Leave => return Ok(None),
                     Choice::Practice => {
+                        practiced = true;
                         let mut excerpt = notes[left..right].to_vec();
                         for n in &mut excerpt {
                             for t in n.ends.iter_mut().flatten() {
@@ -711,6 +1025,7 @@ fn play_pass(
                             pass: 1,
                             game: Game::default(),
                         };
+                        d.game.mode = game.mode;
                         d.restart();
                         practice = Some(d);
                     }
@@ -731,7 +1046,9 @@ struct Drill {
 impl Drill {
     fn restart(&mut self) {
         self.at = self.begin;
+        let mode = self.game.mode;
         self.game = Game::default();
+        self.game.mode = mode;
         self.game.practice = true;
     }
 }
@@ -890,7 +1207,14 @@ fn segment(
                     return Ok(());
                 }
                 game.advance(notes, now);
-                if !keys.is_empty() {
+                game.whammy(notes, now, guitar.whammy().unwrap_or(0));
+                if keys.contains(&crossterm::event::KeyCode::Enter) {
+                    game.activate(now);
+                }
+                if game.failed() {
+                    return Ok(());
+                }
+                if keys.iter().any(|k| *k != crossterm::event::KeyCode::Enter) {
                     paused = Some(now.max(start));
                     return Ok(());
                 }
@@ -916,7 +1240,7 @@ fn segment(
         }
     })();
     let quit = guitar.as_ref().is_some_and(|g| g.quit);
-    if display.is_err() || quit || paused.is_some() {
+    if display.is_err() || quit || paused.is_some() || game.failed() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -928,6 +1252,9 @@ fn segment(
     if quit {
         return Ok(Stop::Quit);
     }
+    if game.failed() {
+        return Ok(Stop::Failed);
+    }
     if let Some(at) = paused {
         return Ok(Stop::Paused(at));
     }
@@ -938,6 +1265,9 @@ fn segment(
     }
     if guitar.is_some() {
         game.advance(notes, f64::INFINITY);
+        if game.failed() {
+            return Ok(Stop::Failed);
+        }
         println!(
             "Finished: {} points · best combo {} · {} hits, {} misses.\n{}",
             game.score, game.best_combo, game.hits, game.misses, game.strums
@@ -949,6 +1279,227 @@ fn segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_phrases_charge_activate_and_expire_in_song_time() {
+        let text = "[Song]\nResolution = 100\n[ExpertSingle]\n0 = S 2 101\n0 = N 0 0\n100 = N 0 0\n200 = S 2 1\n200 = N 0 0\n300 = N 0 0\n400 = N 0 0";
+        let notes = timeline(
+            &chart_timing(text).unwrap(),
+            &crate::chart_summary(text).1[3],
+        );
+        assert_eq!(
+            notes.iter().map(|n| n.star).collect::<Vec<_>>(),
+            [
+                Some((0, false)),
+                Some((0, true)),
+                Some((200, true)),
+                None,
+                None
+            ]
+        );
+        let mut g = Game::default();
+        for n in &notes[..3] {
+            g.input(&notes, n.at, 1, true);
+        }
+        assert_eq!(g.power.percent(), 50);
+        g.activate(1.);
+        assert_eq!(g.multiplier(), 2);
+        g.input(&notes, 1.5, 1, true);
+        assert_eq!(g.score, 250);
+        g.advance(&notes, 9.);
+        assert!(!g.power.active());
+        let mut missed = Game::default();
+        for n in &notes[1..3] {
+            missed.input(&notes, n.at, 1, true);
+        }
+        assert_eq!(missed.power.percent(), 25);
+        missed.activate(1.);
+        assert!(!missed.power.active());
+        let mut accuracy = Game::default();
+        accuracy.mode = Mode::Accuracy;
+        for n in &notes {
+            accuracy.input(&notes, n.at, 1, true);
+        }
+        assert_eq!(accuracy.power.percent(), 0);
+    }
+
+    #[test]
+    fn phrase_and_meter_are_visible_at_the_target_in_standard_only() {
+        let notes = [
+            Note {
+                at: 1.,
+                mask: 3,
+                star: Some((0, true)),
+                ..Default::default()
+            },
+            Note {
+                at: 2.,
+                mask: 4,
+                kind: Kind::Hopo,
+                star: Some((1, true)),
+                ..Default::default()
+            },
+        ]
+        .map(|mut n| {
+            n.visible_until = n.at;
+            n
+        });
+        let render = |g: &Game, now, columns, color| {
+            let mut buf = Vec::new();
+            frame(
+                &mut buf,
+                &notes,
+                now,
+                "Expert",
+                Some((g, 0, "", None)),
+                HighwayView {
+                    color,
+                    rows_per_second: 20,
+                    columns,
+                    height: 28,
+                },
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let mut g = Game::default();
+        let empty = render(&g, 1., 96, false);
+        assert!(empty.contains("▄★▄ ▄★▄"));
+        let tile = format!("{STAR_HEAD_INK}▄★▄\x1b[0m ");
+        assert!(render(&g, 1., 96, true).contains(&tile.repeat(2)));
+        assert!(
+            empty
+                .lines()
+                .skip_while(|l| !l.contains("HIT LINE"))
+                .nth(1)
+                .unwrap()
+                .contains("STAR POWER [····│····║····│····]   0% Charging")
+        );
+        g.input(&notes, 1., 3, true);
+        let hopo = render(&g, 2., 96, true);
+        assert!(hopo.contains("\x1b[1;94m⋆◇⋆\x1b[0m "));
+        assert!(!hopo.contains(STAR_HEAD_INK));
+        assert!(render(&g, 2., 96, false).contains("⋆◇⋆ "));
+        g.input(&notes, 2., 4, true);
+        assert!(render(&g, 2., 40, false).contains("STAR POWER [█│✦║·│·]  50% READY"));
+        assert!(render(&g, 2.3, 96, false).contains("[████│██✦█║"));
+        assert!(render(&g, 2.5, 40, false).contains("STAR POWER [█│█║·│·]  50% READY"));
+        assert!(!render(&g, 2., 96, true).contains(POWER_ROAD));
+        g.activate(2.);
+        let active = render(&g, 2., 96, true);
+        assert!(active.contains(POWER_ROAD) && active.contains("50% ACTIVE ×2"));
+        let mono = render(&g, 2., 96, false);
+        assert!(mono.contains("50% ACTIVE ×2") && !mono.contains(POWER_ROAD));
+        g.advance(&notes, 10.);
+        assert!(!render(&g, 10., 96, true).contains(POWER_ROAD));
+        let mut accuracy = Game::default();
+        accuracy.mode = Mode::Accuracy;
+        let plain = render(&accuracy, 1., 96, true);
+        assert!(
+            !plain.contains('★') && !plain.contains("STAR POWER") && !plain.contains(STAR_HEAD_INK)
+        );
+    }
+
+    #[test]
+    fn missed_phrase_loses_its_stars_but_the_next_phrase_stays_blue() {
+        let notes = [
+            (1., 0, false),
+            (1.2, 0, false),
+            (1.5, 0, true),
+            (1.7, 42, true),
+        ]
+        .map(|(at, id, last)| Note {
+            at,
+            mask: 1,
+            star: Some((id, last)),
+            visible_until: at,
+            ..Default::default()
+        });
+        let mut g = Game::default();
+        g.input(&notes, 1., 1, true);
+        g.advance(&notes, 1.32);
+        let mut buf = Vec::new();
+        frame(
+            &mut buf,
+            &notes,
+            1.32,
+            "Expert",
+            Some((&g, 0, "", None)),
+            HighwayView {
+                color: true,
+                columns: 96,
+                height: 28,
+                rows_per_second: 20,
+            },
+        )
+        .unwrap();
+        let screen = String::from_utf8(buf).unwrap();
+        assert_eq!(screen.matches(STAR_HEAD_INK).count(), 1);
+        assert!(screen.contains("\x1b[1;92m▄▄▄ "));
+        g.input(&notes, 1.5, 1, true);
+        assert_eq!(g.power.percent(), 0);
+        assert!(g.power.collect_progress(1.5).is_none());
+        g.input(&notes, 1.7, 1, true);
+        assert_eq!(g.power.percent(), 25);
+        assert_eq!(g.power.collect_progress(1.7), Some(0.));
+    }
+
+    #[test]
+    fn wide_panel_places_vertical_gauge_beside_colored_multiplier() {
+        let mut g = Game::default();
+        g.streak = 20;
+        let mut buf = Vec::new();
+        frame(
+            &mut buf,
+            &[],
+            0.,
+            "Expert",
+            Some((&g, 0, "", None)),
+            HighwayView {
+                color: true,
+                rows_per_second: 20,
+                columns: 96,
+                height: 30,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.contains("│ │") && l.contains("\x1b[1;93m│  ×3"))
+        );
+        assert_eq!(text.lines().filter(|l| l.contains("│█│")).count(), 5);
+        assert!(!text.contains("ROCK ["));
+    }
+
+    #[test]
+    fn held_points_are_live_tempo_aware_and_stop_on_release() {
+        let text = "[Song]\nResolution = 96\n[SyncTrack]\n0 = B 120000\n96 = B 60000\n[ExpertSingle]\n0 = N 0 288";
+        let notes = timeline(
+            &chart_timing(text).unwrap(),
+            &crate::chart_summary(text).1[3],
+        );
+        for (mode, expected) in [
+            (Mode::Standard, [62, 75, 87, 100]),
+            (Mode::Accuracy, [1000; 4]),
+        ] {
+            let mut g = Game::default();
+            g.mode = mode;
+            g.input(&notes, 0., 1, true);
+            for (t, score) in [0.25, 0.5, 1., 1.5].into_iter().zip(expected) {
+                g.advance(&notes, t);
+                g.advance(&notes, t);
+                assert_eq!(g.score, score);
+            }
+            g.input(&notes, 1.5, 0, false);
+            g.advance(&notes, 3.);
+            assert_eq!((g.score, g.dropped, g.completed), (expected[3], 1, 0));
+        }
+        let mut g = Game::default();
+        g.input(&notes, 0., 1, true);
+        g.advance(&notes, f64::INFINITY);
+        assert_eq!((g.score, g.completed), (125, 1));
+    }
 
     #[test]
     fn open_bar_and_failed_chord_lanes_are_distinct() {
@@ -975,7 +1526,7 @@ mod tests {
                 &notes,
                 t,
                 "Expert",
-                Some((g, 0, "", 0)),
+                Some((g, 0, "", None)),
                 HighwayView {
                     color: true,
                     columns: 0,
@@ -988,6 +1539,9 @@ mod tests {
         };
         let mut g = Game::default();
         assert!(render(&g, 1.).contains("\x1b[1;95m━━━━━━━━━━━━━━━━━━━━\x1b[0m"));
+        g.input(&notes, 1., 0, true);
+        assert!(render(&g, 1.05).contains("\x1b[91m[__]\x1b[0m"));
+        assert!(render(&g, 1.10).contains("\x1b[91m[_] \x1b[0m"));
         g.input(&notes, 2., 3, true);
         g.input(&notes, 2.1, 1, false);
         assert!(render(&g, 2.2).contains("\x1b[92m ┃  \x1b[0m\x1b[90m ┆  "));

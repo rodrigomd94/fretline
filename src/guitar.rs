@@ -15,7 +15,7 @@ enum Control {
     Axis(u8, i16),
 }
 
-pub const LABELS: [&str; 9] = [
+pub const LABELS: [&str; 10] = [
     "Green",
     "Red",
     "Yellow",
@@ -25,6 +25,7 @@ pub const LABELS: [&str; 9] = [
     "Strum down",
     "Start",
     "Whammy",
+    "Star power",
 ];
 
 impl Control {
@@ -111,6 +112,9 @@ struct Extras {
     axes: std::collections::BTreeMap<u8, i16>,
     start_down: bool,
     start_edge: bool,
+    power: Option<u8>,
+    power_down: bool,
+    power_edge: bool,
 }
 
 impl Extras {
@@ -120,6 +124,9 @@ impl Extras {
             ..Default::default()
         };
         if let Some(p) = &s.profile {
+            s.power = fs::read_to_string(p.with_extension("power"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
             s.start = fs::read_to_string(p.with_extension("start"))
                 .ok()
                 .and_then(|s| s.trim().parse().ok());
@@ -141,6 +148,11 @@ impl Extras {
         s
     }
     fn update(&mut self, e: Event) {
+        if e.kind & 0x7f == 1 && self.power == Some(e.number) {
+            let down = e.value != 0;
+            self.power_edge |= e.kind == 1 && down && !self.power_down;
+            self.power_down = down;
+        }
         if e.kind & 0x7f == 2 {
             self.axes.insert(e.number, e.value);
         }
@@ -298,8 +310,14 @@ impl Guitar {
     pub fn whammy(&self) -> u8 {
         self.extras.amount()
     }
+    pub fn mapped_whammy(&self) -> Option<u8> {
+        self.extras.whammy.map(|_| self.whammy())
+    }
     pub fn take_start(&mut self) -> bool {
         std::mem::take(&mut self.extras.start_edge)
+    }
+    pub fn take_power(&mut self) -> bool {
+        std::mem::take(&mut self.extras.power_edge)
     }
 
     pub fn binding_rows(&self) -> Vec<(String, String)> {
@@ -328,6 +346,18 @@ impl Guitar {
                 .unwrap_or_else(|| "Not mapped".into()),
             format!("{}%", self.whammy()),
         ));
+        rows.push((
+            self.extras
+                .power
+                .map(|n| Control::Button(n).label())
+                .unwrap_or_else(|| "Not mapped".into()),
+            if self.extras.power_down {
+                "PRESSED"
+            } else {
+                "—"
+            }
+            .into(),
+        ));
         rows
     }
 
@@ -347,6 +377,7 @@ impl Guitar {
                 0..7 => "bindings",
                 7 => "start",
                 8 => "whammy",
+                9 => "power",
                 _ => return Err("Unknown control".into()),
             });
         let baseline = self.extras.axes.clone();
@@ -380,10 +411,12 @@ impl Guitar {
                 if row < 5 && !matches!(c, Control::Button(_)) {
                     continue;
                 }
-                if matches!(c,Control::Button(n) if Some(n)==self.extras.start)
+                if matches!(c,Control::Button(n) if Some(n)==self.extras.start || Some(n)==self.extras.power)
                     || matches!(c,Control::Axis(n,_) if self.extras.whammy.is_some_and(|(axis,_,_)|axis==n))
                 {
-                    return Ok("Already assigned to Start or Whammy; nothing changed.".into());
+                    return Ok(
+                        "Already assigned to Start, Star power or Whammy; nothing changed.".into(),
+                    );
                 }
                 let mut new = self.controls.clone();
                 let mut msg = format!("{} mapped to {}.", LABELS[row], c.label());
@@ -407,15 +440,28 @@ impl Guitar {
                 self.down[row] = true;
                 return Ok(msg);
             }
-            if row == 7
+            if matches!(row, 7 | 9)
                 && let Some(Control::Button(n)) = e.pressed()
             {
-                if self.controls.contains(&Control::Button(n)) {
+                if self.controls.contains(&Control::Button(n))
+                    || Some(n)
+                        == if row == 7 {
+                            self.extras.power
+                        } else {
+                            self.extras.start
+                        }
+                {
                     return Ok(
-                        "Button already assigned to a fret or strum; nothing changed.".into(),
+                        "Button already assigned to another action; nothing changed.".into(),
                     );
                 }
                 fs::write(&path, format!("{n}\n")).map_err(|e| e.to_string())?;
+                if row == 9 {
+                    self.extras.power = Some(n);
+                    self.extras.power_edge = false;
+                    self.extras.power_down = true;
+                    return Ok("Star power mapped.".into());
+                }
                 self.extras.start = Some(n);
                 self.extras.start_edge = false;
                 self.extras.start_down = true;

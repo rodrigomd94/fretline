@@ -6,6 +6,7 @@ mod guitar;
 mod input;
 mod midi;
 mod preview;
+mod results;
 mod settings;
 
 use std::{collections::BTreeMap, env, fs, io, path::Path, process::ExitCode};
@@ -64,19 +65,41 @@ struct Gem {
     forced: bool,
     forced_hopo: Option<bool>,
     tap: bool,
+    star: Option<(u64, bool)>, // phrase start tick, final head
 }
 type Track = BTreeMap<u64, Gem>;
+
+fn mark_star(track: &mut Track, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let Some((&last, _)) = track.range(start..end).next_back() else {
+        return;
+    };
+    for (&tick, gem) in track.range_mut(start..end) {
+        gem.star = Some((start, tick == last));
+    }
+}
 
 fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
     let mut meta = Metadata::default();
     let mut hits = [const { Track::new() }; 4];
+    let mut phrases = Vec::new();
     for (section, key, value) in fields(text) {
         if section == "Song" {
             meta.field(key, value);
         } else if let Some(i) = DIFFICULTIES.iter().position(|d| *d == section) {
             let mut event = value.split_whitespace();
             // Frets 0–4 and open notes (7) are playable; forced/tap markers aren't.
-            if event.next() == Some("N")
+            let ty = event.next();
+            if ty == Some("S")
+                && event.next() == Some("2")
+                && let Ok(t) = key.parse::<u64>()
+                && let Some(len) = event.next().and_then(|v| v.parse().ok())
+            {
+                phrases.push((i, t, t.saturating_add(len)));
+            }
+            if ty == Some("N")
                 && let Some(lane @ 0..=7) = event.next().and_then(|s| s.parse::<u8>().ok())
                 && let Ok(tick) = key.parse()
                 && let Some(length) = event.next().and_then(|s| s.parse().ok())
@@ -95,6 +118,9 @@ fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
     }
     for track in &mut hits {
         track.retain(|_, gem| gem.mask != 0);
+    }
+    for (i, start, end) in phrases {
+        mark_star(&mut hits[i], start, end);
     }
     (meta, hits)
 }
@@ -226,6 +252,10 @@ fn options(args: &[String]) -> Result<(Option<&str>, Option<Riff>), String> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let result = match (args.next(), args.next()) {
+        (Some(cmd), None) if cmd == "--version" => {
+            println!("fretline {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         (Some(cmd), None) if cmd == "calibrate" => calibrate::run(),
         (Some(cmd), dir) if cmd == "browse" && args.len() == 0 => {
             browser::run(dir.as_deref().map(Path::new))

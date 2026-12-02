@@ -93,6 +93,7 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
             )
         });
         let mut phrases = Vec::new();
+        let mut star = Vec::new();
         let mut sys_starts = BTreeMap::new();
         let mut active = BTreeMap::new();
         let mut tick = 0u64;
@@ -140,6 +141,14 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
                         MidiMessage::NoteOff { key, .. } => (key.as_int(), false),
                         _ => continue,
                     };
+                    if key == 116 {
+                        if on {
+                            active.insert((channel, key), tick);
+                        } else if let Some(start) = active.remove(&(channel, key)) {
+                            star.push((start, tick));
+                        }
+                        continue;
+                    }
                     if let Some((level, mark)) = note_marker(key) {
                         if on {
                             active.insert((channel, key), tick);
@@ -175,6 +184,11 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
         for phrase in phrases {
             phrase.apply(&mut tracks);
         }
+        for (start, end) in star {
+            for track in &mut tracks {
+                crate::mark_star(track, start, end);
+            }
+        }
     }
     Ok(Chart {
         meta: Metadata::default(),
@@ -190,6 +204,22 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn midi_116_is_an_exclusive_ended_phrase_not_a_gem() {
+        let mut events = b"\x00\xff\x03\x0bPART GUITAR".to_vec();
+        events.extend([
+            0, 0x90, 116, 100, 0, 96, 100, 10, 96, 0, 0, 98, 100, 10, 98, 0, 0, 116, 0, 0, 97, 100,
+            10, 97, 0, 0, 255, 47, 0,
+        ]);
+        let mut bytes = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk".to_vec();
+        bytes.extend((events.len() as u32).to_be_bytes());
+        bytes.extend(events);
+        let c = parse(&bytes).unwrap();
+        assert_eq!(
+            c.tracks[3].values().map(|g| g.star).collect::<Vec<_>>(),
+            [Some((0, false)), Some((0, true)), None]
+        );
+    }
     #[test]
     fn midi_modifiers_reach_the_playable_timeline() {
         use crate::game::Kind::*;

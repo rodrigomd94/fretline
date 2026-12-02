@@ -129,6 +129,7 @@ enum Action {
     Select,
     Back,
     Filter,
+    Search,
     Settings,
     Text(char),
     Erase,
@@ -168,6 +169,7 @@ impl Filter {
 fn keyboard_action(key: KeyCode) -> Option<Action> {
     Some(match key {
         KeyCode::F(2) => Action::Settings,
+        KeyCode::F(3) => Action::Filter,
         KeyCode::Up => Action::Up,
         KeyCode::Down => Action::Down,
         KeyCode::Enter => Action::Select,
@@ -251,6 +253,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     actions.push(Action::Filter);
                 } else if held & !before & 8 != 0 {
                     actions.push(Action::Settings);
+                } else if held & !before & 16 != 0 {
+                    actions.push(Action::Search);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -264,10 +268,14 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             redraw = true;
             let a = match a {
                 Action::Erase if difficulty.is_some() || !filter.editing => Action::Back,
-                Action::Text('y' | 'Y') if !filter.editing => Action::Filter,
+                Action::Text('/') if !filter.editing || difficulty.is_some() => Action::Search,
                 other => other,
             };
             match a {
+                Action::Search => {
+                    difficulty = None;
+                    filter.editing = true;
+                }
                 Action::Settings => {
                     crate::settings::menu(&mut guitar)?;
                     if guitar.quit {
@@ -278,9 +286,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     break;
                 }
                 Action::Text(c) if difficulty.is_none() => {
-                    if c != '/' || filter.editing {
-                        filter.query.push(c);
-                    }
+                    filter.query.push(c);
                     filter.editing = true;
                     filter.rebuild(&songs, &mut visible, &mut cursor);
                 }
@@ -329,6 +335,9 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                         }
                         guitar.clear_keys();
                         status = match result {
+                            Ok(Some(card)) if card.failed => {
+                                format!("Song failed · {} pts · {}", card.points, song.title)
+                            }
                             Ok(Some(card)) => format!(
                                 "{} pts · Best combo {} · {}",
                                 card.points, card.best, song.title

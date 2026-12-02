@@ -110,7 +110,7 @@ pub fn with_inputs(inputs: &mut Inputs) -> Result<String, String> {
                     eprint!("\r{} taps recorded  ", taps.errors.len());
                 }
             })?;
-            cancelled = inputs.quit || !keys.is_empty();
+            cancelled = inputs.quit || keys.iter().any(|k| *k != crossterm::event::KeyCode::Enter);
             if cancelled {
                 break;
             }

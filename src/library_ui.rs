@@ -66,10 +66,22 @@ impl View<'_> {
         let query = if self.filter.editing {
             format!("{}▏", self.filter.query)
         } else {
-            "Type artist or song title…".into()
+            "Type artist or title · / or orange to search".into()
         };
         f.render_widget(
-            Paragraph::new(query).block(Block::bordered().title(" Search ")),
+            Paragraph::new(query).block(
+                Block::bordered()
+                    .title(if self.filter.editing {
+                        " Search · typing "
+                    } else {
+                        " Search "
+                    })
+                    .border_style(if self.filter.editing {
+                        accent
+                    } else {
+                        Style::default()
+                    }),
+            ),
             search,
         );
         let selected = self.visible.get(self.cursor).map(|&i| &self.songs[i]);
@@ -158,7 +170,7 @@ impl View<'_> {
         }
         f.render_widget(
             Paragraph::new(format!(
-                "{}\nF2/Blue: settings   ↑↓/strum: move   Enter/green: select   Esc/red: back   Yellow: filter",
+                "{}\nF2/Blue: settings   ↑↓/strum: move   Enter/green: select   Esc/red: back   F3/Yellow: filter",
                 self.status
             ))
             .wrap(Wrap { trim: true }),

@@ -18,6 +18,7 @@ use std::{
 struct Keyboard {
     old: Termios,
     releases: bool,
+    enhanced: bool,
 }
 impl Keyboard {
     fn open() -> io::Result<Self> {
@@ -31,8 +32,20 @@ impl Keyboard {
         mode.input_flags
             .remove(InputFlags::ICRNL | InputFlags::IXON);
         termios::tcsetattr(&stdin, SetArg::TCSANOW, &mode)?;
-        let kb = Self { old, releases };
-        if releases {
+        let kb = Self {
+            old,
+            releases,
+            enhanced: false,
+        };
+        execute!(io::stdout(), EnableFocusChange)?;
+        Ok(kb)
+    }
+    fn set_game_mode(&mut self, game: bool) -> io::Result<()> {
+        let enable = game && self.releases;
+        if enable == self.enhanced {
+            return Ok(());
+        }
+        if enable {
             execute!(
                 io::stdout(),
                 PushKeyboardEnhancementFlags(
@@ -41,15 +54,17 @@ impl Keyboard {
                         | Flags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
                 )
             )?;
+        } else {
+            execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
         }
-        execute!(io::stdout(), EnableFocusChange)?;
-        Ok(kb)
+        self.enhanced = enable;
+        Ok(())
     }
 }
 impl Drop for Keyboard {
     fn drop(&mut self) {
         let _ = execute!(io::stdout(), DisableFocusChange);
-        if self.releases {
+        if self.enhanced {
             let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         }
         let _ = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.old);
@@ -131,8 +146,8 @@ impl Inputs {
     pub fn clear_keys(&mut self) {
         self.frets = 0;
     }
-    pub fn whammy(&self) -> u8 {
-        self.guitar.as_ref().map_or(0, Guitar::whammy)
+    pub fn whammy(&self) -> Option<u8> {
+        self.guitar.as_ref().and_then(Guitar::mapped_whammy)
     }
     pub fn binding_rows(&self) -> Option<Vec<(String, String)>> {
         self.guitar.as_ref().map(Guitar::binding_rows)
@@ -192,13 +207,17 @@ impl Inputs {
         if self.guitar.as_mut().is_some_and(Guitar::take_start) {
             menu_keys.push(if menu { KeyCode::F(2) } else { KeyCode::Esc });
         }
+        if self.guitar.as_mut().is_some_and(Guitar::take_power) && !menu {
+            menu_keys.push(KeyCode::Enter);
+        }
         let now = Instant::now();
         if let Some(dir) = self.repeat.poll(now, direction, pressed) {
             input(now, self.held(), self.held(), Some(dir));
         }
-        let Some(k) = &self.keyboard else {
+        let Some(k) = &mut self.keyboard else {
             return Ok(menu_keys);
         };
+        k.set_game_mode(!menu)?;
         let guitar = self.guitar.as_ref().map_or(0, Guitar::held);
         while event::poll(Duration::ZERO)? {
             let t = Instant::now();
@@ -227,6 +246,10 @@ impl Inputs {
                     menu_keys.push(key.code);
                 }
                 Event::Key(key) if !menu => {
+                    if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter {
+                        menu_keys.push(KeyCode::Enter);
+                        continue;
+                    }
                     if key.kind == KeyEventKind::Press
                         && matches!(key.code, KeyCode::Esc | KeyCode::Char('p' | 'P'))
                     {
