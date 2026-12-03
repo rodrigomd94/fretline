@@ -1,8 +1,30 @@
 # Publishing a release
 
-Use a Linux machine with Git, Rust, Python 3.11+, and the GitHub CLI signed
-in with release access to the repository. The binary targets the machine's
-native Rust host triple. A build made on x86-64 is not a Raspberry Pi binary.
+## Automated GitHub Actions release (recommended)
+
+Pushing a version tag `v<version>` triggers `.github/workflows/release.yml`,
+which runs all checks and builds native Linux archives for both **x86-64** and
+**ARM64** (64-bit Raspberry Pi), plus `fretline-server` binaries and a combined
+`SHA256SUMS` file:
+
+1. Set the package version in `Cargo.toml` and update `Cargo.lock`
+   (`cargo check --offline`). Commit and push to `main`.
+2. Create and push the matching tag:
+
+   ```sh
+   git tag v0.3.0
+   git push origin v0.3.0
+   ```
+
+The workflow verifies that the tag matches `Cargo.toml`, runs formatting,
+Clippy, Rust tests, and Go server tests on both architectures, and creates the
+GitHub Release automatically.
+
+## Local manual release
+
+If you want to build and publish a native binary locally instead of using CI,
+use a Linux machine with Git, Rust, Python 3.11+, and the GitHub CLI signed in
+with release access. The binary targets the machine's native Rust host triple.
 
 1. Set the package version in `Cargo.toml` and update `Cargo.lock`. Commit
    and push everything that belongs in this release to `main`.

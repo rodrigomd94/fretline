@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Build on Ubuntu 22.04 (glibc 2.35) so binaries run on Debian 12
+          # (Raspberry Pi OS Bookworm) and newer Linux distributions.
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            goarch: amd64
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.mod
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Run Rust checks
+        run: |
+          cargo fmt --check
+          cargo test --locked --target "${{ matrix.target }}"
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build and package fretline
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release/fretline"
+          test "$("$bin" --version)" = "fretline ${VERSION}"
+          mkdir -p dist
+          tar -czf "dist/fretline-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
+            -C "$(dirname "$bin")" fretline
+
+      - name: Test and package fretline-server
+        working-directory: server
+        run: |
+          go test ./...
+          go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" \
+            go build -ldflags="-s -w" -o ../dist/fretline-server .
+          tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz" \
+            -C ../dist fretline-server
+          rm -f ../dist/fretline-server
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums and create release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" *.tar.gz SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "Fretline ${GITHUB_REF_NAME}" \
+            --generate-notes
