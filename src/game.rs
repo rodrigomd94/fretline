@@ -299,12 +299,9 @@ impl Game {
         self.advance_holds(notes, now);
     }
 
-    pub fn input(&mut self, notes: &[Note], now: f64, held: u8, strum: bool) {
-        self.advance(notes, now);
-        if self.failed() {
-            return;
-        }
-        let before = std::mem::replace(&mut self.held, held);
+    // Resuming after a menu may release a sustain, but isn't a playable attack.
+    pub fn sync_frets(&mut self, now: f64, held: u8) {
+        self.held = held;
         let mut dropped = 0;
         self.active.retain(|h| {
             let lane = h.lane;
@@ -322,6 +319,15 @@ impl Game {
         if dropped != 0 {
             self.signal(now, dropped, Judgment::Dropped);
         }
+    }
+
+    pub fn input(&mut self, notes: &[Note], now: f64, held: u8, strum: bool) {
+        self.advance(notes, now);
+        if self.failed() {
+            return;
+        }
+        let before = self.held;
+        self.sync_frets(now, held);
         if let Some(n) = notes.get(self.next)
             && now >= n.at - WINDOW
         {

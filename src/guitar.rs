@@ -79,7 +79,10 @@ fn device() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("FRETLINE_JOYSTICK") {
         return Ok(path.into());
     }
-    fs::read_dir("/dev/input/by-id")?
+    if let Some(path) = fs::read_dir("/dev/input/by-id")
+        .ok()
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
         .find(|path| {
@@ -92,12 +95,39 @@ fn device() -> io::Result<PathBuf> {
                 && name.ends_with("-joystick")
                 && !name.ends_with("-event-joystick")
         })
-        .ok_or_else(|| {
-            io::Error::other("no Santroller joystick found; set FRETLINE_JOYSTICK=/dev/input/jsN")
-        })
+    {
+        return Ok(path);
+    }
+    // Never prompt to map an arbitrary joystick (including virtual mice).
+    // Outside wired autodetection, only use an unambiguous, known BT profile.
+    let mut known = fs::read_dir("/dev/input")?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            bluetooth_profile(p).is_some_and(|id| {
+                crate::config_dir().is_some_and(|dir| {
+                    dir.join("controllers")
+                        .join(id)
+                        .with_extension("bindings")
+                        .is_file()
+                })
+            })
+        });
+    match (known.next(), known.next()) {
+        (Some(path), None) => Ok(path),
+        (Some(_), Some(_)) => Err(io::Error::other(
+            "multiple saved Bluetooth guitars connected; set FRETLINE_JOYSTICK=/dev/input/jsN",
+        )),
+        _ => Err(io::Error::other(
+            "no known guitar found; set FRETLINE_JOYSTICK=/dev/input/jsN",
+        )),
+    }
 }
 
 pub struct Guitar {
+    path: PathBuf,
+    name: String,
+    _life: std::sync::Arc<()>,
     controls: Vec<Control>,
     down: [bool; 7],
     extras: Extras,
@@ -173,13 +203,48 @@ impl Extras {
     }
 }
 
+fn bluetooth_id(bus: &str, uniq: &str) -> Option<String> {
+    let address = uniq.trim();
+    if bus.trim() != "0005"
+        || address.len() != 17
+        || !address
+            .split(':')
+            .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(format!(
+        "bluetooth-{}",
+        address.replace(':', "").to_ascii_lowercase()
+    ))
+}
+
+fn bluetooth_profile(device: &Path) -> Option<String> {
+    if device.parent()? != Path::new("/dev/input") {
+        return None;
+    }
+    let name = device.file_name()?.to_str()?;
+    let number = name.strip_prefix("js")?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sys = Path::new("/sys/class/input").join(name).join("device");
+    bluetooth_id(
+        &fs::read_to_string(sys.join("id/bustype")).ok()?,
+        &fs::read_to_string(sys.join("uniq")).ok()?,
+    )
+}
+
 fn profile_path(device: &Path) -> Option<PathBuf> {
     let root = crate::config_dir()?;
+    let target = fs::canonicalize(device).ok()?;
+    if let Some(id) = bluetooth_profile(&target) {
+        return Some(root.join("controllers").join(id).with_extension("bindings"));
+    }
     // Prefer the stable USB ID even if the player supplied /dev/input/jsN.
     let stable = if device.parent() == Some(Path::new("/dev/input/by-id")) {
         device.to_owned()
     } else {
-        let target = fs::canonicalize(device).ok()?;
         fs::read_dir("/dev/input/by-id")
             .ok()
             .into_iter()
@@ -291,15 +356,96 @@ impl Guitar {
             }
             controls
         };
+        Self::start_reader(file, path, profile, controls)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    // The lobby only opens mapped joydev nodes; never run mapping prompts
+    // while scanning, nor open the primary controller twice through aliases.
+    pub fn additional(existing: &[&Guitar]) -> Vec<Self> {
+        let mut found = Vec::new();
+        for path in fs::read_dir("/dev/input")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            let Some(n) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.strip_prefix("js"))
+            else {
+                continue;
+            };
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || existing.iter().any(|g| g.path == path)
+            {
+                continue;
+            }
+            let Some(profile) = profile_path(&path) else {
+                continue;
+            };
+            let Some(controls) = fs::read_to_string(&profile).ok().and_then(|s| decode(&s)) else {
+                continue;
+            };
+            if let Ok(g) =
+                File::open(&path).and_then(|f| Self::start_reader(f, path, Some(profile), controls))
+            {
+                found.push(g);
+            }
+        }
+        found
+    }
+
+    fn start_reader(
+        mut file: File,
+        path: PathBuf,
+        profile: Option<PathBuf>,
+        controls: Vec<Control>,
+    ) -> io::Result<Self> {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::os::fd::AsFd;
+        let path = path.canonicalize()?;
+        let name = path
+            .file_name()
+            .and_then(|n| {
+                fs::read_to_string(Path::new("/sys/class/input").join(n).join("device/name")).ok()
+            })
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(60)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Guitar".into());
         let (tx, rx) = mpsc::channel();
+        let life = std::sync::Arc::new(());
+        let live = std::sync::Arc::downgrade(&life);
         thread::spawn(move || {
-            while let Ok(event) = Event::read(&mut file) {
+            while live.strong_count() != 0 {
+                match poll(&mut [PollFd::new(file.as_fd(), PollFlags::POLLIN)], 250u16) {
+                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(event) = Event::read(&mut file) else {
+                    break;
+                };
                 if tx.send((Instant::now(), event)).is_err() {
                     break;
                 }
             }
         });
         Ok(Self {
+            path,
+            name,
+            _life: life,
             controls,
             down: [false; 7],
             extras: Extras::load(profile),
@@ -576,6 +722,19 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_identity_is_transport_specific_and_not_a_joydev_number() {
+        assert_eq!(
+            bluetooth_id("0005\n", "AA:bb:00:01:02:03\n").as_deref(),
+            Some("bluetooth-aabb00010203")
+        );
+        assert_ne!(
+            bluetooth_id("0005", "AA:bb:00:01:02:03"),
+            bluetooth_id("0005", "AA:bb:00:01:02:04")
+        );
+        assert!(bluetooth_id("0003", "AA:bb:00:01:02:03").is_none());
+        assert!(bluetooth_id("0005", "../not-an-address").is_none());
+    }
+    #[test]
     fn profiles_round_trip_both_hat_directions_and_reject_bad_maps() {
         let controls: Vec<_> = (0..5)
             .map(Control::Button)
@@ -595,6 +754,9 @@ mod tests {
             .chain([Control::Axis(7, -1), Control::Axis(7, 1)])
             .collect();
         let mut guitar = Guitar {
+            path: PathBuf::new(),
+            name: "test".into(),
+            _life: std::sync::Arc::new(()),
             controls,
             down: [false; 7],
             extras: Extras::default(),

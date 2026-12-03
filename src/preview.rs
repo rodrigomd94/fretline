@@ -7,11 +7,15 @@ use std::{
 };
 
 use crate::{
-    DIFFICULTIES, Timing, Track, fields,
+    DIFFICULTIES, Instrument, Timing, Track, fields,
     game::{Game, Kind, Mode, Note},
     input::Inputs,
+    instrument::Selection,
     results::ResultCard,
 };
+
+mod couch;
+pub use couch::play_couch;
 
 // BPM values are stored in thousandths; convert once, not once per frame.
 pub(crate) fn chart_timing(chart: &str) -> Result<Timing, String> {
@@ -250,6 +254,51 @@ fn frame(
     } else {
         height.saturating_sub(reserved).max(1)
     };
+    let mode = if player.is_some() { "PLAY" } else { "PREVIEW" };
+    writeln!(
+        out,
+        "\x1b[HFRETLINE  /  {mode}  /  {difficulty}   {now:7.2}s\x1b[K"
+    )?;
+    board(
+        out,
+        notes,
+        now,
+        player,
+        Board {
+            color,
+            rows_per_second,
+            count,
+            pad,
+            side,
+        },
+    )?;
+    player_footer(out, now, player, view, pad, side)
+}
+
+type PlayerView<'a> = Option<(&'a Game, u8, &'a str, Option<u8>)>;
+
+struct Board {
+    color: bool,
+    rows_per_second: u8,
+    count: usize,
+    pad: usize,
+    side: bool,
+}
+
+fn board(
+    out: &mut impl Write,
+    notes: &[Note],
+    now: f64,
+    player: PlayerView<'_>,
+    layout: Board,
+) -> io::Result<()> {
+    let Board {
+        color,
+        rows_per_second,
+        count,
+        pad,
+        side,
+    } = layout;
     let seconds_per_row = 1. / f64::from(rows_per_second);
     let mut rows = vec![(0u8, Kind::Strum); count];
     let mut stars = vec![false; count];
@@ -297,11 +346,6 @@ fn frame(
             }
         }
     }
-    let mode = if player.is_some() { "PLAY" } else { "PREVIEW" };
-    writeln!(
-        out,
-        "\x1b[HFRETLINE  /  {mode}  /  {difficulty}   {now:7.2}s\x1b[K"
-    )?;
     let blue =
         color && player.is_some_and(|(g, _, _, _)| g.mode == Mode::Standard && g.power.active());
     let (road, rail, reset) = if blue {
@@ -467,6 +511,18 @@ fn frame(
         }
         writeln!(out, "{reset}\x1b[K")?;
     }
+    Ok(())
+}
+
+fn player_footer(
+    out: &mut impl Write,
+    now: f64,
+    player: PlayerView<'_>,
+    view: HighwayView,
+    pad: usize,
+    side: bool,
+) -> io::Result<()> {
+    let HighwayView { color, columns, .. } = view;
     if let Some((g, _, hint, whammy)) = player {
         if g.mode == Mode::Standard {
             star_meter(out, g, now, columns, color)?;
@@ -758,66 +814,50 @@ pub(crate) fn clock_at((sample, anchor): (f64, Instant), when: Instant) -> f64 {
 pub fn run(
     dir: &Path,
     playable: bool,
+    part: Option<Instrument>,
     level: Option<&str>,
     riff: Option<crate::Riff>,
 ) -> Result<(), String> {
     let crate::Chart { tracks, timing, .. } = crate::load_chart(dir)?;
-    let available: Vec<_> = DIFFICULTIES
-        .iter()
-        .zip(&tracks)
-        .filter(|(_, t)| !t.is_empty())
-        .map(|(s, t)| (s.trim_end_matches("Single"), t))
-        .collect();
-    let default = available.last().ok_or("no five-fret lead guitar track")?;
-    let &(difficulty, track) = match level {
-        None if playable && available.len() == 1 => {
-            eprintln!("Only {} guitar is charted for this song.", default.0);
-            default
+    let parts: Vec<_> = tracks.keys().copied().collect();
+    let first = *parts.first().ok_or("no supported five-fret parts")?;
+    let interactive = playable && io::stdin().is_terminal();
+    let part_names: Vec<_> = parts.iter().map(ToString::to_string).collect();
+    let part = match part {
+        Some(p) if !tracks.contains_key(&p) => {
+            return Err(format!(
+                "{p} unavailable. Available: {}",
+                part_names.join(", ")
+            ));
         }
-        None if playable && io::stdin().is_terminal() => {
-            eprintln!("Choose guitar difficulty:");
-            for (i, (name, track)) in available.iter().enumerate() {
-                eprintln!("  {}. {name} ({} notes)", i + 1, track.len());
-            }
-            loop {
-                eprint!("Type a number or name [Enter: {}]: ", default.0);
-                io::stderr().flush().map_err(|e| e.to_string())?;
-                let mut input = String::new();
-                if io::stdin()
-                    .read_line(&mut input)
-                    .map_err(|e| e.to_string())?
-                    == 0
-                {
-                    return Err("difficulty selection cancelled".into());
-                }
-                let input = input.trim();
-                if input.is_empty() {
-                    break default;
-                }
-                if let Some((_, choice)) = available.iter().enumerate().find(|(i, (name, _))| {
-                    name.eq_ignore_ascii_case(input) || input.parse::<usize>() == Ok(i + 1)
-                }) {
-                    break choice;
-                }
-                eprintln!("Choose a listed difficulty.");
-            }
+        Some(p) => p,
+        None if interactive && level.is_none() && parts.len() > 1 => {
+            parts[prompt("instrument", &part_names, 0)?]
         }
-        None => default,
-        Some(s) => available
+        None => first,
+    };
+    let levels = &tracks[&part];
+    let available: Vec<_> = (0..4).filter(|&i| !levels[i].is_empty()).collect();
+    let names: Vec<_> = available.iter().map(|&i| DIFFICULTIES[i]).collect();
+    let last = names.len() - 1;
+    let pos = match level {
+        Some(s) => names
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(s))
+            .position(|n| n.eq_ignore_ascii_case(s))
             .ok_or_else(|| {
                 format!(
-                    "difficulty {s:?} unavailable. Available: {}",
-                    available
-                        .iter()
-                        .map(|(n, _)| *n)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "{part} difficulty {s:?} unavailable. Available: {}",
+                    names.join(", ")
                 )
             })?,
+        None if interactive && last > 0 => prompt(&format!("{part} difficulty"), &names, last)?,
+        None => last,
     };
-    let mut notes = calibrated_timeline(timing, track)?;
+    let choice = Selection {
+        part,
+        level: available[pos],
+    };
+    let mut notes = calibrated_timeline(timing, &levels[choice.level])?;
     if let Some(r) = riff {
         notes.retain(|n| (r.start..r.end).contains(&n.at));
         if notes.is_empty() {
@@ -837,13 +877,13 @@ pub fn run(
     if riff.is_none()
         && let Some(input) = &mut guitar
     {
-        full_session(dir, &audio, &notes, difficulty, input, false)?;
+        full_session(dir, &audio, &notes, choice, input, false)?;
         return Ok(());
     }
     for pass in 1..=riff.map_or(1, |r| r.passes) {
         let heading = riff.map_or_else(
-            || difficulty.to_owned(),
-            |r| format!("{difficulty}   LOOP {pass}/{}", r.passes),
+            || choice.to_string(),
+            |r| format!("{choice}   LOOP {pass}/{}", r.passes),
         );
         if play_pass(
             &audio,
@@ -862,44 +902,71 @@ pub fn run(
     Ok(())
 }
 
+fn prompt(label: &str, names: &[impl AsRef<str>], default: usize) -> Result<usize, String> {
+    eprintln!("Choose {label}:");
+    for (i, name) in names.iter().enumerate() {
+        eprintln!("  {}. {}", i + 1, name.as_ref());
+    }
+    loop {
+        eprint!(
+            "Type a number or name [Enter: {}]: ",
+            names[default].as_ref()
+        );
+        io::stderr().flush().map_err(|e| e.to_string())?;
+        let mut input = String::new();
+        if io::stdin()
+            .read_line(&mut input)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err(format!("{label} selection cancelled"));
+        }
+        let input = input.trim();
+        if input.is_empty() {
+            return Ok(default);
+        }
+        if let Some(i) = names.iter().enumerate().position(|(i, n)| {
+            n.as_ref().eq_ignore_ascii_case(input) || input.parse::<usize>() == Ok(i + 1)
+        }) {
+            return Ok(i);
+        }
+        eprintln!("Choose a listed {label}.");
+    }
+}
+
 pub fn play_selected(
     dir: &Path,
-    level: usize,
+    choice: Selection,
     guitar: &mut Inputs,
 ) -> Result<Option<ResultCard>, String> {
     let crate::Chart { tracks, timing, .. } = crate::load_chart(dir)?;
-    if tracks[level].is_empty() {
-        return Err("Selected guitar track is empty".into());
-    }
-    let notes = calibrated_timeline(timing, &tracks[level])?;
+    let track = tracks
+        .get(&choice.part)
+        .and_then(|levels| levels.get(choice.level))
+        .filter(|t| !t.is_empty())
+        .ok_or("Selected track is no longer available")?;
+    let notes = calibrated_timeline(timing, track)?;
     let audio = crate::audio::SongAudio::discover(dir)?;
-    full_session(
-        dir,
-        &audio,
-        &notes,
-        DIFFICULTIES[level].trim_end_matches("Single"),
-        guitar,
-        true,
-    )
+    full_session(dir, &audio, &notes, choice, guitar, true)
 }
 
 fn full_session(
     dir: &Path,
     audio: &crate::audio::SongAudio,
     notes: &[Note],
-    difficulty: &str,
+    choice: Selection,
     guitar: &mut Inputs,
     library: bool,
 ) -> Result<Option<ResultCard>, String> {
     let mode = crate::settings::mode()?;
-    let key = crate::results::key(dir, difficulty, mode).map_err(|e| e.to_string())?;
-    let heading = format!("{difficulty} · {}", mode.name());
+    let key = crate::results::key(dir, choice, mode).map_err(|e| e.to_string())?;
+    let heading = format!("{choice} · {}", mode.name());
     loop {
         let Some(card) = play_pass(audio, notes, &heading, Some(guitar), None, library, mode)?
         else {
             return Ok(None);
         };
-        if !crate::results::screen(guitar, &card, &key, difficulty, library)? {
+        if !crate::results::screen(guitar, &card, &key, &choice.to_string(), library)? {
             return Ok(Some(card));
         }
     }
@@ -1147,6 +1214,71 @@ fn segment(
     } = seg;
     let color = std::env::var_os("NO_COLOR").is_none();
     let rate = scroll_rate()?;
+    let stop = playback(audio, start, end, |out, clock, now| {
+        if let Some(guitar) = &mut guitar {
+            let keys = guitar.events(false, |when, _, held, strum| {
+                let at = clock_at(clock, when);
+                if at >= start {
+                    game.input(notes, at, held, strum.is_some());
+                }
+            })?;
+            if guitar.quit {
+                return Ok(Some(Stop::Quit));
+            }
+            game.advance(notes, now);
+            game.whammy(notes, now, guitar.whammy().unwrap_or(0));
+            if keys.contains(&crossterm::event::KeyCode::Enter) {
+                game.activate(now);
+            }
+            if game.failed() {
+                return Ok(Some(Stop::Failed));
+            }
+            if keys.iter().any(|k| *k != crossterm::event::KeyCode::Enter) {
+                return Ok(Some(Stop::Paused(now.max(start))));
+            }
+        }
+        let (columns, height) = crossterm::terminal::size().unwrap_or_default();
+        frame(
+            out,
+            notes,
+            now,
+            heading,
+            guitar
+                .as_ref()
+                .map(|g| (&*game, g.held(), g.hint(), g.whammy())),
+            HighwayView {
+                color,
+                rows_per_second: rate,
+                columns: columns.into(),
+                height: height.into(),
+            },
+        )?;
+        Ok(None)
+    })?;
+    if matches!(stop, Stop::Finished) && guitar.is_some() {
+        game.advance(notes, f64::INFINITY);
+        if game.failed() {
+            return Ok(Stop::Failed);
+        }
+        println!(
+            "Finished: {} points · best combo {} · {} hits, {} misses.\n{}",
+            game.score, game.best_combo, game.hits, game.misses, game.strums
+        );
+    }
+    Ok(stop)
+}
+
+// Own the single ffplay process, clock anchors and frame cadence for any layout.
+fn playback(
+    audio: &crate::audio::SongAudio,
+    start: f64,
+    end: Option<f64>,
+    mut draw: impl FnMut(
+        &mut io::BufWriter<io::StdoutLock<'_>>,
+        (f64, Instant),
+        f64,
+    ) -> io::Result<Option<Stop>>,
+) -> Result<Stop, String> {
     let fps = crate::settings::fps()?;
     let period = Duration::from_secs_f64(1. / f64::from(fps));
     let mut command = Command::new("ffplay");
@@ -1171,7 +1303,7 @@ fn segment(
         .map_err(|e| format!("can't start ffplay (install FFmpeg with ffplay): {e}"))?;
     let (rx, reader) = clock_reader(child.stderr.take().unwrap(), offset);
     let mut drew = false;
-    let mut paused = None;
+    let mut stop = None;
     let display = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(io::stdout().lock());
         let Ok(mut clock) = rx.recv() else {
@@ -1196,51 +1328,15 @@ fn segment(
             if !drew {
                 write!(out, "\x1b[2J")?;
             }
-            if let Some(guitar) = &mut guitar {
-                let keys = guitar.events(false, |when, _, held, strum| {
-                    let at = clock_at(clock, when);
-                    if at >= start {
-                        game.input(notes, at, held, strum.is_some());
-                    }
-                })?;
-                if guitar.quit {
-                    return Ok(());
-                }
-                game.advance(notes, now);
-                game.whammy(notes, now, guitar.whammy().unwrap_or(0));
-                if keys.contains(&crossterm::event::KeyCode::Enter) {
-                    game.activate(now);
-                }
-                if game.failed() {
-                    return Ok(());
-                }
-                if keys.iter().any(|k| *k != crossterm::event::KeyCode::Enter) {
-                    paused = Some(now.max(start));
-                    return Ok(());
-                }
+            stop = draw(&mut out, clock, now)?;
+            if stop.is_some() {
+                return Ok(());
             }
-            let (columns, height) = crossterm::terminal::size().unwrap_or_default();
-            frame(
-                &mut out,
-                notes,
-                now,
-                heading,
-                guitar
-                    .as_ref()
-                    .map(|g| (&*game, g.held(), g.hint(), g.whammy())),
-                HighwayView {
-                    color,
-                    rows_per_second: rate,
-                    columns: usize::from(columns),
-                    height: usize::from(height),
-                },
-            )?;
             drew = true;
             std::thread::sleep(period.saturating_sub(tick.elapsed()));
         }
     })();
-    let quit = guitar.as_ref().is_some_and(|g| g.quit);
-    if display.is_err() || quit || paused.is_some() || game.failed() {
+    if display.is_err() || stop.is_some() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -1249,29 +1345,13 @@ fn segment(
         .map_err(|_| "audio-clock reader stopped")?
         .map_err(|e| e.to_string())?;
     display.map_err(|e| e.to_string())?;
-    if quit {
-        return Ok(Stop::Quit);
-    }
-    if game.failed() {
-        return Ok(Stop::Failed);
-    }
-    if let Some(at) = paused {
-        return Ok(Stop::Paused(at));
+    if let Some(stop) = stop {
+        return Ok(stop);
     }
     if !status.success() || !drew {
         return Err(format!(
             "ffplay ended without usable playback ({status}): {diagnostic}"
         ));
-    }
-    if guitar.is_some() {
-        game.advance(notes, f64::INFINITY);
-        if game.failed() {
-            return Ok(Stop::Failed);
-        }
-        println!(
-            "Finished: {} points · best combo {} · {} hits, {} misses.\n{}",
-            game.score, game.best_combo, game.hits, game.misses, game.strums
-        );
     }
     Ok(Stop::Finished)
 }
@@ -1285,7 +1365,7 @@ mod tests {
         let text = "[Song]\nResolution = 100\n[ExpertSingle]\n0 = S 2 101\n0 = N 0 0\n100 = N 0 0\n200 = S 2 1\n200 = N 0 0\n300 = N 0 0\n400 = N 0 0";
         let notes = timeline(
             &chart_timing(text).unwrap(),
-            &crate::chart_summary(text).1[3],
+            &crate::chart_summary(text).1[&Instrument::Lead][3],
         );
         assert_eq!(
             notes.iter().map(|n| n.star).collect::<Vec<_>>(),
@@ -1477,7 +1557,7 @@ mod tests {
         let text = "[Song]\nResolution = 96\n[SyncTrack]\n0 = B 120000\n96 = B 60000\n[ExpertSingle]\n0 = N 0 288";
         let notes = timeline(
             &chart_timing(text).unwrap(),
-            &crate::chart_summary(text).1[3],
+            &crate::chart_summary(text).1[&Instrument::Lead][3],
         );
         for (mode, expected) in [
             (Mode::Standard, [62, 75, 87, 100]),
@@ -1605,7 +1685,10 @@ mod tests {
             "{chart}\n[ExpertSingle]\n0 = N 0 384\n0 = N 1 0\n64 = N 2 0\n128 = N 5 0\n128 = N 1 0\n192 = N 6 0\n192 = N 0 0\n384 = N 7 0"
         );
         let (_, tracks) = crate::chart_summary(&chart);
-        let notes = timeline(&chart_timing(&chart).unwrap(), &tracks[3]);
+        let notes = timeline(
+            &chart_timing(&chart).unwrap(),
+            &tracks[&Instrument::Lead][3],
+        );
         assert_eq!(notes[0].ends[0], Some(1.75));
         assert_eq!(notes[0].at, 0.25);
         assert_eq!(notes[3].at, 0.75);

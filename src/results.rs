@@ -1,4 +1,4 @@
-use crate::{game::Mode, input::Inputs};
+use crate::{DIFFICULTIES, Instrument, game::Mode, input::Inputs, instrument::Selection};
 use crossterm::event::KeyCode;
 use std::{
     fs,
@@ -20,7 +20,7 @@ pub struct ResultCard {
 
 // Identify chart contents rather than a machine-specific library path. Version
 // the rules so future multiplier/star-power changes don't compete with these PBs.
-pub fn key(dir: &Path, difficulty: &str, mode: Mode) -> io::Result<String> {
+pub fn key(dir: &Path, choice: Selection, mode: Mode) -> io::Result<String> {
     let chart = dir.join("notes.chart");
     let bytes = fs::read(if chart.is_file() {
         chart
@@ -31,8 +31,16 @@ pub fn key(dir: &Path, difficulty: &str, mode: Mode) -> io::Result<String> {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
     let version = if mode == Mode::Standard { "v3" } else { "v1" };
+    // Lead is the original record format; leave those filenames untouched.
+    let prefix = match choice.part {
+        Instrument::Lead => "",
+        Instrument::Bass => "bass-",
+        Instrument::Rhythm => "rhythm-",
+        Instrument::Coop => "coop-",
+    };
+    let difficulty = DIFFICULTIES[choice.level];
     Ok(format!(
-        "{version}-{hash:016x}-{difficulty}-{}",
+        "{version}-{hash:016x}-{prefix}{difficulty}-{}",
         mode.name()
     ))
 }
@@ -80,11 +88,30 @@ fn records_are_content_difficulty_and_mode_specific_and_never_decrease() {
     fs::create_dir(&root).unwrap();
     let chart = root.join("notes.chart");
     fs::write(&chart, "chart one").unwrap();
-    let k = key(&root, "Hard", Mode::Standard).unwrap();
-    assert_ne!(k, key(&root, "Expert", Mode::Standard).unwrap());
-    assert_ne!(k, key(&root, "Hard", Mode::Accuracy).unwrap());
+    let hard = Selection {
+        part: Instrument::Lead,
+        level: 2,
+    };
+    let k = key(&root, hard, Mode::Standard).unwrap();
+    assert_ne!(
+        k,
+        key(&root, Selection { level: 3, ..hard }, Mode::Standard).unwrap()
+    );
+    assert_ne!(k, key(&root, hard, Mode::Accuracy).unwrap());
+    assert_ne!(
+        k,
+        key(
+            &root,
+            Selection {
+                part: Instrument::Bass,
+                ..hard
+            },
+            Mode::Standard
+        )
+        .unwrap()
+    );
     fs::write(chart, "chart two").unwrap();
-    assert_ne!(k, key(&root, "Hard", Mode::Standard).unwrap());
+    assert_ne!(k, key(&root, hard, Mode::Standard).unwrap());
     assert_eq!(update(&root, &k, 50).unwrap(), None);
     assert_eq!(update(&root, &k, 40).unwrap(), Some(50));
     assert_eq!(update(&root, &k, 80).unwrap(), Some(50));

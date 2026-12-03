@@ -1,4 +1,4 @@
-use super::{DIFFICULTIES, Filter, Song};
+use super::{DIFFICULTIES, Filter, Page, Song};
 use crossterm::{
     cursor::Show,
     execute,
@@ -36,7 +36,7 @@ pub(super) struct View<'a> {
     pub visible: &'a [usize],
     pub filter: &'a Filter,
     pub cursor: usize,
-    pub difficulty: Option<usize>,
+    pub page: Page,
     pub scanning: bool,
     pub status: &'a str,
 }
@@ -87,9 +87,9 @@ impl View<'_> {
         let selected = self.visible.get(self.cursor).map(|&i| &self.songs[i]);
         let details = selected.map_or_else(String::new, |s| {
             s.issue.map(str::to_string).unwrap_or_else(|| {
-                s.levels
+                s.parts
                     .iter()
-                    .map(|&i| DIFFICULTIES[i].trim_end_matches("Single"))
+                    .map(|(part, _)| part.to_string())
                     .collect::<Vec<_>>()
                     .join(" / ")
             })
@@ -101,14 +101,27 @@ impl View<'_> {
             let [l, r] = Layout::vertical([C::Min(2), C::Length(1)]).areas(body);
             (l, r)
         };
-        let (items, pos, caption) = if let (Some(d), Some(s)) = (self.difficulty, selected) {
+        let (items, pos, caption) = if let Page::Mode(i) = self.page {
             (
-                s.levels
+                vec!["Solo".into(), "Couch co-op".into()],
+                i,
+                " Choose how to play ".into(),
+            )
+        } else if let (Page::Difficulty { instrument, cursor }, Some(s)) = (self.page, selected) {
+            let (part, levels) = &s.parts[instrument];
+            (
+                levels
                     .iter()
-                    .map(|&i| DIFFICULTIES[i].trim_end_matches("Single").to_owned())
+                    .map(|&i| DIFFICULTIES[i].to_owned())
                     .collect::<Vec<_>>(),
-                d,
-                " Choose guitar difficulty ",
+                cursor,
+                format!(" {part} · Choose difficulty "),
+            )
+        } else if let (Page::Instrument(i), Some(s)) = (self.page, selected) {
+            (
+                s.parts.iter().map(|(part, _)| part.to_string()).collect(),
+                i,
+                " Choose instrument ".into(),
             )
         } else {
             let page = usize::from(list.height.saturating_sub(2)).max(1);
@@ -131,7 +144,7 @@ impl View<'_> {
                     })
                     .collect(),
                 self.cursor - start,
-                " Songs ",
+                " Songs ".into(),
             )
         };
         let panel = Block::bordered().title(caption);
@@ -170,7 +183,7 @@ impl View<'_> {
         }
         f.render_widget(
             Paragraph::new(format!(
-                "{}\nF2/Blue: settings   ↑↓/strum: move   Enter/green: select   Esc/red: back   F3/Yellow: filter",
+                "{}\nF4: couch co-op   Enter/green: select   ↑↓/strum: move   Esc/red: back   F2/Blue: settings   F3/Yellow: filter",
                 self.status
             ))
             .wrap(Wrap { trim: true }),

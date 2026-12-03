@@ -1,4 +1,4 @@
-use crate::{DIFFICULTIES, fields, input::Inputs};
+use crate::{DIFFICULTIES, Instrument, fields, input::Inputs, instrument::Selection};
 use crossterm::event::KeyCode;
 #[path = "library_ui.rs"]
 mod ui;
@@ -13,8 +13,16 @@ use std::{
 struct Song {
     dir: PathBuf,
     title: String,
-    levels: Vec<usize>,
+    parts: Vec<(Instrument, Vec<usize>)>,
     issue: Option<&'static str>,
+}
+
+impl Song {
+    fn choices(&self) -> impl Iterator<Item = Selection> + '_ {
+        self.parts.iter().flat_map(|&(part, ref levels)| {
+            levels.iter().map(move |&level| Selection { part, level })
+        })
+    }
 }
 
 fn describe(dir: &Path) -> Option<Song> {
@@ -23,16 +31,17 @@ fn describe(dir: &Path) -> Option<Song> {
     if !chart.is_file() && !dir.join("notes.mid").is_file() && !ini.is_file() {
         return None;
     }
-    let mut levels = Vec::new();
+    let mut parts = Vec::new();
     let mut meta = crate::Metadata::default();
     let issue = if chart.is_file() || dir.join("notes.mid").is_file() {
         match crate::load_chart(dir) {
             Ok(chart) => {
                 meta = chart.meta;
-                let tracks = chart.tracks;
-                levels.extend((0..4).filter(|&i| !tracks[i].is_empty()));
-                if levels.is_empty() {
-                    Some("no five-fret guitar")
+                for (part, tracks) in chart.tracks {
+                    parts.push((part, (0..4).filter(|&i| !tracks[i].is_empty()).collect()));
+                }
+                if parts.is_empty() {
+                    Some("no supported five-fret parts")
                 } else if crate::audio::SongAudio::discover(dir).is_err() {
                     Some("no supported audio")
                 } else {
@@ -63,7 +72,7 @@ fn describe(dir: &Path) -> Option<Song> {
     Some(Song {
         dir: dir.to_owned(),
         title: clean(&title),
-        levels,
+        parts,
         issue,
     })
 }
@@ -131,6 +140,7 @@ enum Action {
     Filter,
     Search,
     Settings,
+    Couch,
     Text(char),
     Erase,
 }
@@ -170,6 +180,7 @@ fn keyboard_action(key: KeyCode) -> Option<Action> {
     Some(match key {
         KeyCode::F(2) => Action::Settings,
         KeyCode::F(3) => Action::Filter,
+        KeyCode::F(4) => Action::Couch,
         KeyCode::Up => Action::Up,
         KeyCode::Down => Action::Down,
         KeyCode::Enter => Action::Select,
@@ -190,6 +201,14 @@ fn move_cursor(index: usize, down: bool, len: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Songs,
+    Mode(usize),
+    Instrument(usize),
+    Difficulty { instrument: usize, cursor: usize },
+}
+
 pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let root = root_path(arg)?;
     let (tx, rx) = mpsc::sync_channel(32);
@@ -200,7 +219,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut songs: Vec<Song> = Vec::new();
     let mut visible = Vec::<usize>::new();
     let mut filter = Filter::default();
-    let (mut cursor, mut difficulty) = (0usize, None::<usize>);
+    let (mut cursor, mut page) = (0usize, Page::Songs);
     let (mut scanning, mut redraw) = (true, true);
     let mut status = String::new();
     loop {
@@ -231,7 +250,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 visible: &visible,
                 filter: &filter,
                 cursor,
-                difficulty,
+                page,
                 scanning,
                 status: &status,
             };
@@ -267,13 +286,39 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             status.clear();
             redraw = true;
             let a = match a {
-                Action::Erase if difficulty.is_some() || !filter.editing => Action::Back,
-                Action::Text('/') if !filter.editing || difficulty.is_some() => Action::Search,
+                Action::Select if page == Page::Mode(1) => Action::Couch,
+                Action::Erase if page != Page::Songs || !filter.editing => Action::Back,
+                Action::Text('/') if !filter.editing || page != Page::Songs => Action::Search,
                 other => other,
             };
             match a {
+                Action::Couch => {
+                    if let Some(&i) = visible.get(cursor) {
+                        if let Some(reason) = songs[i].issue {
+                            status = format!("Cannot play: {reason}");
+                        } else {
+                            let song = &songs[i];
+                            let result = crate::preview::play_couch(
+                                &song.dir,
+                                &song.choices().collect::<Vec<_>>(),
+                                &mut guitar,
+                            );
+                            status = match result {
+                                Ok(Some(score)) => format!("Band score: {score} · {}", song.title),
+                                Ok(None) => "Couch session stopped".into(),
+                                Err(e) => format!("Cannot play co-op: {}", clean(&e)),
+                            };
+                            ui.terminal.clear().map_err(|e| e.to_string())?;
+                            if guitar.quit {
+                                return Ok(());
+                            }
+                            page = Page::Songs;
+                            break;
+                        }
+                    }
+                }
                 Action::Search => {
-                    difficulty = None;
+                    page = Page::Songs;
                     filter.editing = true;
                 }
                 Action::Settings => {
@@ -285,7 +330,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     ui.terminal.clear().map_err(|e| e.to_string())?;
                     break;
                 }
-                Action::Text(c) if difficulty.is_none() => {
+                Action::Text(c) if page == Page::Songs => {
                     filter.query.push(c);
                     filter.editing = true;
                     filter.rebuild(&songs, &mut visible, &mut cursor);
@@ -296,12 +341,22 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     filter.rebuild(&songs, &mut visible, &mut cursor);
                 }
                 Action::Filter => {
-                    if difficulty.is_none() {
+                    if page == Page::Songs {
                         filter.playable = !filter.playable;
                         filter.rebuild(&songs, &mut visible, &mut cursor);
                     }
                 }
-                Action::Back if difficulty.is_some() => difficulty = None,
+                Action::Back if page != Page::Songs => {
+                    page = match page {
+                        Page::Difficulty { instrument, .. }
+                            if songs[visible[cursor]].parts.len() > 1 =>
+                        {
+                            Page::Instrument(instrument)
+                        }
+                        Page::Instrument(_) | Page::Difficulty { .. } => Page::Mode(0),
+                        _ => Page::Songs,
+                    };
+                }
                 Action::Back if filter.editing => {
                     filter.editing = false;
                     filter.query.clear();
@@ -313,20 +368,42 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 }
                 Action::Up | Action::Down => {
                     let down = matches!(a, Action::Down);
-                    if let Some(d) = difficulty {
-                        difficulty =
-                            Some(move_cursor(d, down, songs[visible[cursor]].levels.len()));
-                    } else {
-                        cursor = move_cursor(cursor, down, visible.len());
+                    match &mut page {
+                        Page::Songs => cursor = move_cursor(cursor, down, visible.len()),
+                        Page::Mode(i) => *i = move_cursor(*i, down, 2),
+                        Page::Instrument(i) => {
+                            *i = move_cursor(*i, down, songs[visible[cursor]].parts.len())
+                        }
+                        Page::Difficulty {
+                            instrument,
+                            cursor: d,
+                        } => {
+                            *d = move_cursor(
+                                *d,
+                                down,
+                                songs[visible[cursor]].parts[*instrument].1.len(),
+                            )
+                        }
                     }
                 }
                 Action::Select if !visible.is_empty() => {
                     let song = &songs[visible[cursor]];
                     if let Some(reason) = song.issue {
                         status = format!("Cannot play: {reason}");
-                    } else if let Some(d) = difficulty {
-                        let result =
-                            crate::preview::play_selected(&song.dir, song.levels[d], &mut guitar);
+                    } else if let Page::Difficulty {
+                        instrument,
+                        cursor: d,
+                    } = page
+                    {
+                        let (part, levels) = &song.parts[instrument];
+                        let result = crate::preview::play_selected(
+                            &song.dir,
+                            Selection {
+                                part: *part,
+                                level: levels[d],
+                            },
+                            &mut guitar,
+                        );
                         // Playback draws outside Ratatui; invalidate its diff buffer.
                         ui.terminal.clear().map_err(|e| e.to_string())?;
                         if guitar.quit {
@@ -345,10 +422,21 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                             Ok(None) => format!("Stopped: {}", song.title),
                             Err(e) => format!("Could not play: {}", clean(&e)),
                         };
-                        difficulty = None;
+                        page = Page::Songs;
                         break;
                     } else {
-                        difficulty = Some(0);
+                        page = match page {
+                            Page::Songs => Page::Mode(0),
+                            Page::Instrument(instrument) => Page::Difficulty {
+                                instrument,
+                                cursor: 0,
+                            },
+                            Page::Mode(0) if song.parts.len() == 1 => Page::Difficulty {
+                                instrument: 0,
+                                cursor: 0,
+                            },
+                            _ => Page::Instrument(0),
+                        };
                     }
                 }
                 Action::Select => {}

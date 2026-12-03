@@ -71,9 +71,11 @@ impl Drop for Keyboard {
     }
 }
 
+#[derive(Default)]
 pub struct Inputs {
     guitar: Option<Guitar>,
     keyboard: Option<Keyboard>,
+    admin_keys: bool, // two guitars claimed: keyboard keeps pause/quit, never plays
     frets: u8,
     repeat: MenuRepeat,
     pub quit: bool,
@@ -128,6 +130,7 @@ impl Inputs {
         Ok(Self {
             guitar,
             keyboard,
+            admin_keys: false,
             frets: 0,
             repeat: MenuRepeat::default(),
             quit: false,
@@ -246,7 +249,10 @@ impl Inputs {
                     menu_keys.push(key.code);
                 }
                 Event::Key(key) if !menu => {
-                    if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter {
+                    if !self.admin_keys
+                        && key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Enter
+                    {
                         menu_keys.push(KeyCode::Enter);
                         continue;
                     }
@@ -255,6 +261,9 @@ impl Inputs {
                     {
                         menu_keys.push(key.code);
                         break;
+                    }
+                    if self.admin_keys {
+                        continue;
                     }
                     let before = self.frets | guitar;
                     let strum = game_key(&mut self.frets, k.releases, key);
@@ -269,6 +278,10 @@ impl Inputs {
         Ok(menu_keys)
     }
 }
+
+#[path = "couch_inputs.rs"]
+mod couch;
+pub use couch::CouchInputs;
 
 fn game_key(frets: &mut u8, releases: bool, key: KeyEvent) -> bool {
     if key.kind == KeyEventKind::Repeat

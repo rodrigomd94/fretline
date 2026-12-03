@@ -1,9 +1,11 @@
+mod attach;
 mod audio;
 mod browser;
 mod calibrate;
 mod game;
 mod guitar;
 mod input;
+mod instrument;
 mod midi;
 mod preview;
 mod results;
@@ -11,7 +13,7 @@ mod settings;
 
 use std::{collections::BTreeMap, env, fs, io, path::Path, process::ExitCode};
 
-const DIFFICULTIES: [&str; 4] = ["EasySingle", "MediumSingle", "HardSingle", "ExpertSingle"];
+use instrument::{DIFFICULTIES, Instrument, Parts};
 
 fn config_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -81,14 +83,14 @@ fn mark_star(track: &mut Track, start: u64, end: u64) {
     }
 }
 
-fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
+fn chart_summary(text: &str) -> (Metadata, Parts) {
     let mut meta = Metadata::default();
-    let mut hits = [const { Track::new() }; 4];
+    let mut hits = Parts::new();
     let mut phrases = Vec::new();
     for (section, key, value) in fields(text) {
         if section == "Song" {
             meta.field(key, value);
-        } else if let Some(i) = DIFFICULTIES.iter().position(|d| *d == section) {
+        } else if let Some((part, i)) = instrument::chart_section(section) {
             let mut event = value.split_whitespace();
             // Frets 0–4 and open notes (7) are playable; forced/tap markers aren't.
             let ty = event.next();
@@ -97,14 +99,14 @@ fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
                 && let Ok(t) = key.parse::<u64>()
                 && let Some(len) = event.next().and_then(|v| v.parse().ok())
             {
-                phrases.push((i, t, t.saturating_add(len)));
+                phrases.push((part, i, t, t.saturating_add(len)));
             }
             if ty == Some("N")
                 && let Some(lane @ 0..=7) = event.next().and_then(|s| s.parse::<u8>().ok())
                 && let Ok(tick) = key.parse()
                 && let Some(length) = event.next().and_then(|s| s.parse().ok())
             {
-                let gem = hits[i].entry(tick).or_default();
+                let gem = hits.entry(part).or_default()[i].entry(tick).or_default();
                 match lane {
                     5 => gem.forced = true,
                     6 => gem.tap = true,
@@ -116,11 +118,14 @@ fn chart_summary(text: &str) -> (Metadata, [Track; 4]) {
             }
         }
     }
-    for track in &mut hits {
+    for track in hits.values_mut().flatten() {
         track.retain(|_, gem| gem.mask != 0);
     }
-    for (i, start, end) in phrases {
-        mark_star(&mut hits[i], start, end);
+    hits.retain(|_, levels| levels.iter().any(|t| !t.is_empty()));
+    for (part, i, start, end) in phrases {
+        if let Some(levels) = hits.get_mut(&part) {
+            mark_star(&mut levels[i], start, end);
+        }
     }
     (meta, hits)
 }
@@ -134,7 +139,7 @@ struct Timing {
 
 struct Chart {
     meta: Metadata,
-    tracks: [Track; 4],
+    tracks: Parts,
     timing: Timing,
 }
 
@@ -187,16 +192,14 @@ fn inspect(dir: &Path) -> Result<(), String> {
     audio.sort();
     println!("Title: {}", meta.name.as_deref().unwrap_or("(unknown)"));
     println!("Artist: {}", meta.artist.as_deref().unwrap_or("(unknown)"));
-    if hits.iter().all(Track::is_empty) {
-        println!("Guitar: no five-fret lead notes found");
+    if hits.is_empty() {
+        println!("No supported five-fret parts found");
     }
-    for (section, ticks) in DIFFICULTIES.iter().zip(hits) {
-        if !ticks.is_empty() {
-            println!(
-                "Guitar ({}): {} notes",
-                section.trim_end_matches("Single"),
-                ticks.len()
-            );
+    for (part, levels) in hits {
+        for (difficulty, ticks) in DIFFICULTIES.iter().zip(levels) {
+            if !ticks.is_empty() {
+                println!("{part} ({difficulty}): {} notes", ticks.len());
+            }
         }
     }
     println!(
@@ -257,18 +260,28 @@ fn main() -> ExitCode {
             Ok(())
         }
         (Some(cmd), None) if cmd == "calibrate" => calibrate::run(),
+        (Some(cmd), Some(flag))
+            if cmd == "attach"
+                && flag == "--player"
+                && args.len() == 1
+                && args.next().is_some_and(|s| s == "2") =>
+        {
+            attach::run()
+        }
         (Some(cmd), dir) if cmd == "browse" && args.len() == 0 => {
             browser::run(dir.as_deref().map(Path::new))
         }
         (Some(cmd), Some(dir)) if cmd == "inspect" && args.len() == 0 => inspect(Path::new(&dir)),
         (Some(cmd), Some(dir)) if cmd == "preview" || cmd == "play" => {
             let opts: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            options(&opts)
-                .and_then(|(level, riff)| preview::run(Path::new(&dir), cmd == "play", level, riff))
+            let part = opts.first().and_then(|s| Instrument::from_cli(s));
+            options(&opts[usize::from(part.is_some())..]).and_then(|(level, riff)| {
+                preview::run(Path::new(&dir), cmd == "play", part, level, riff)
+            })
         }
         _ => {
             eprintln!(
-                "Usage: fretline calibrate | fretline browse [library-folder] | fretline inspect <song-folder> | fretline <preview|play> <song-folder> [difficulty] [--loop START END [PASSES]]"
+                "Usage: fretline calibrate | fretline browse [library-folder] | fretline attach --player 2 | fretline inspect <song-folder> | fretline <preview|play> <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]]"
             );
             return ExitCode::from(2);
         }
@@ -287,13 +300,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_chords_once_and_ignores_markers_and_other_instruments() {
+    fn counts_chords_once_and_keeps_only_playable_parts_and_levels() {
         let (meta, hits) = chart_summary(
             "\u{feff}[Song]\r\n{\r\n Name = \"Example\"\r\n}\r\n\
              [ExpertSingle]\n0 = N 1 0\n0 = N 4 0\n10 = N 5 0\n12 = N 6 0\n\
-             20 = N 7 100\n30 = S 2 10\n[HardDoubleBass]\n0 = N 0 0",
+             20 = N 7 100\n0 = S 2 10\n[HardDoubleBass]\n0 = N 0 0\n\
+             [ExpertDoubleBass]\n10 = N 6 0\n[MediumDoubleRhythm]\n3 = N 2 9\n\
+             [EasyDoubleGuitar]\n0 = N 0 0\n[ExpertDrums]\n0 = N 3 0",
         );
         assert_eq!(meta.name.as_deref(), Some("Example"));
-        assert_eq!(hits.map(|h| h.len()), [0, 0, 0, 2]);
+        assert_eq!(
+            hits[&Instrument::Lead].each_ref().map(Track::len),
+            [0, 0, 0, 2]
+        );
+        assert_eq!(
+            hits[&Instrument::Bass].each_ref().map(Track::len),
+            [0, 0, 1, 0]
+        );
+        assert_eq!(hits[&Instrument::Bass][2][&0].star, None);
+        assert_eq!(hits[&Instrument::Rhythm][1][&3].lengths[2], 9);
+        assert_eq!(hits[&Instrument::Coop][0].len(), 1);
     }
 }
