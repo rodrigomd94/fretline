@@ -1,12 +1,15 @@
-use super::{Board, Stop, board, clock_at, playback, scroll_rate, timeline};
+use super::{BoardBuf, BoardLayout, PlayerHud, board, scroll_rate};
 use crate::{
     audio::SongAudio,
+    chart::timeline,
     game::{Game, Mode, Note},
-    input::{CouchInputs, Inputs},
-    instrument::Selection,
+    input::{CouchInputs, Inputs, wait_slice},
+    instrument::{FretMask, Selection},
+    playback::{ClockAnchor, PlaybackTick, Stop, playback},
 };
-use crossterm::{event::KeyCode, terminal};
+use crossterm::event::KeyCode;
 use std::{
+    fmt::Write as _,
     io::{self, Write},
     path::Path,
     time::Duration,
@@ -14,7 +17,7 @@ use std::{
 
 const MIN_SIZE: (u16, u16) = (72, 12);
 
-fn fits((w, h): (u16, u16)) -> bool {
+const fn fits((w, h): (u16, u16)) -> bool {
     w >= MIN_SIZE.0 && h >= MIN_SIZE.1
 }
 
@@ -29,12 +32,12 @@ impl Player {
     fn step(
         &mut self,
         input: &mut Inputs,
-        clock: (f64, std::time::Instant),
+        clock: ClockAnchor,
         now: f64,
         start: f64,
     ) -> io::Result<bool> {
-        let keys = input.events(false, |when, _, held, strum| {
-            let at = clock_at(clock, when);
+        let batch = input.events(false, |when, _, held, strum| {
+            let at = clock.song_time_at(when);
             if at >= start {
                 self.game.input(&self.notes, at, held, strum.is_some());
             }
@@ -42,10 +45,10 @@ impl Player {
         self.game.advance(&self.notes, now);
         self.game
             .whammy(&self.notes, now, input.whammy().unwrap_or(0));
-        if keys.contains(&KeyCode::Enter) {
+        if batch.power_pressed {
             self.game.activate(now);
         }
-        Ok(keys.iter().any(|k| *k != KeyCode::Enter))
+        Ok(batch.pause_pressed)
     }
 }
 
@@ -55,6 +58,7 @@ fn band(players: &[Player; 2]) -> u64 {
 
 pub fn play_couch(
     dir: &Path,
+    stream: Option<&str>,
     choices: &[Selection],
     inputs: &mut Inputs,
 ) -> Result<Option<u64>, String> {
@@ -65,29 +69,30 @@ pub fn play_couch(
         };
         let tracks = setup.tracks;
         pool.play(setup, |devices, names| {
-            run(dir, tracks, devices, names, display.as_mut())
+            run(dir, stream, tracks, devices, names, display.as_mut())
         })
     })
 }
 
 fn run(
     dir: &Path,
+    stream: Option<&str>,
     choices: [Selection; 2],
     devices: &mut [Inputs; 2],
     names: [String; 2],
     mut display: Option<&mut crate::attach::Host>,
 ) -> Result<Option<u64>, String> {
-    if !fits(terminal::size().map_err(|e| e.to_string())?) {
+    if !fits(devices[0].terminal_size()) {
         return Err(
             "Enlarge the terminal to at least 72 columns × 12 rows for both highways.".into(),
         );
     }
-    let mut chart = crate::load_chart(dir)?;
+    let mut chart = crate::chart::load_chart(dir)?;
     chart.timing.offset += f64::from(crate::calibrate::offset_ms()?) / 1000.;
-    let audio = SongAudio::discover(dir)?;
+    let audio = SongAudio::for_library(dir, stream)?;
     let mode = crate::settings::mode()?;
     let rate = scroll_rate()?;
-    let color = std::env::var_os("NO_COLOR").is_none();
+    let color = crate::color_enabled();
     let load = |choice: Selection, device: String| {
         let track = chart
             .tracks
@@ -95,12 +100,12 @@ fn run(
             .and_then(|levels| levels.get(choice.level))
             .filter(|t| !t.is_empty())
             .ok_or("Selected track is no longer available")?;
-        let mut game = Game::default();
-        game.mode = mode;
+        let (tempo, notes) = timeline(&chart.timing, track);
+        let game = Game::new(mode, tempo);
         Ok::<_, String>(Player {
             device,
             choice,
-            notes: timeline(&chart.timing, track),
+            notes,
             game,
         })
     };
@@ -108,38 +113,50 @@ fn run(
     let mut players = [load(choices[0], p1)?, load(choices[1], p2)?];
     let mut start = 0.;
     let mut layout = None;
+    let mut scratch = BoardBuf::default();
     loop {
-        let stop = playback(&audio, start, None, |out, clock, now| {
-            let size = terminal::size()?;
-            if !fits(size) {
-                return Ok(Some(Stop::Paused(now.max(start))));
-            }
-            let mut pause = false;
-            for (p, input) in players.iter_mut().zip(&mut *devices) {
-                pause |= p.step(input, clock, now, start)?;
-                if input.quit {
-                    return Ok(Some(Stop::Quit));
+        let stop = playback(&audio, start, None, |tick| match tick {
+            PlaybackTick::Waiting => {
+                for input in &mut *devices {
+                    let batch = input.events(false, |_, _, _, _| {})?;
+                    if input.quit {
+                        return Ok(Some(Stop::Quit));
+                    }
+                    if batch.pause_pressed {
+                        return Ok(Some(Stop::Paused(start)));
+                    }
                 }
+                Ok(None)
             }
-            if pause {
-                return Ok(Some(Stop::Paused(now.max(start))));
+            PlaybackTick::Frame { out, clock, now } => {
+                let mut pause = false;
+                for (p, input) in players.iter_mut().zip(&mut *devices) {
+                    pause |= p.step(input, clock, now, start)?;
+                    if input.quit {
+                        return Ok(Some(Stop::Quit));
+                    }
+                }
+                let size = devices[0].terminal_size();
+                if !fits(size) || pause {
+                    return Ok(Some(Stop::Paused(now.max(start))));
+                }
+                let frame = CouchFrame {
+                    players: &players,
+                    controls: devices.each_ref().map(|d| (d.held(), d.whammy())),
+                    now,
+                    rate,
+                    color,
+                };
+                let attached = display.as_mut().is_some_and(|d| {
+                    d.tick(|size, bytes| frame.draw(bytes, &mut scratch, size, Some(1)))
+                });
+                if layout != Some((size, attached)) {
+                    out.write_all(b"\x1b[2J")?;
+                    layout = Some((size, attached));
+                }
+                frame.draw(out, &mut scratch, size, attached.then_some(0))?;
+                Ok(None)
             }
-            let frame = CouchFrame {
-                players: &players,
-                controls: devices.each_ref().map(|d| (d.held(), d.whammy())),
-                now,
-                rate,
-                color,
-            };
-            let attached = display
-                .as_mut()
-                .is_some_and(|d| d.tick(|size, bytes| frame.draw(bytes, size, Some(1))));
-            if layout != Some((size, attached)) {
-                write!(out, "\x1b[2J")?;
-                layout = Some((size, attached));
-            }
-            frame.draw(out, size, attached.then_some(0))?;
-            Ok(None)
         })?;
         match stop {
             Stop::Quit | Stop::Failed => return Ok(None),
@@ -153,6 +170,9 @@ fn run(
                     display.as_deref_mut(),
                     b"\x1b[2J\x1b[HCOUCH CO-OP / PAUSED - resume on the host",
                 )? {
+                    return Ok(None);
+                }
+                if !crate::session::countdown_devices(devices, display.as_deref_mut())? {
                     return Ok(None);
                 }
                 for (p, d) in players.iter_mut().zip(&mut *devices) {
@@ -204,40 +224,51 @@ fn confirm(
         }
         for d in &mut *devices {
             let mut choose = None;
-            let keys = d
+            let batch = d
                 .events(true, |_, before, held, _| {
-                    let press = held & !before;
-                    if press & 2 != 0 {
+                    let press = held.rising_edges(before);
+                    if press.contains(FretMask::RED) {
                         choose = Some(false);
-                    } else if press & 1 != 0 {
+                    } else if press.contains(FretMask::GREEN) {
                         choose = Some(true);
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            if d.quit || keys.contains(&KeyCode::Esc) || choose == Some(false) {
+            if d.quit || batch.keys.contains(&KeyCode::Esc) || choose == Some(false) {
                 return Ok(false);
             }
-            if (keys.contains(&KeyCode::Enter) || choose == Some(true))
-                && (!resume || fits(terminal::size().map_err(|e| e.to_string())?))
+            if (batch.keys.contains(&KeyCode::Enter) || choose == Some(true))
+                && (!resume || fits(d.terminal_size()))
             {
                 return Ok(true);
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        let wait = display.is_some().then_some(Duration::from_millis(80));
+        wait_slice(devices, wait);
     }
+}
+
+fn write_truncated(out: &mut impl Write, text: &str, max_chars: usize) -> io::Result<()> {
+    for ch in text.chars().take(max_chars) {
+        let mut buf = [0u8; 4];
+        out.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
+    }
+    Ok(())
 }
 
 struct CouchFrame<'a> {
     players: &'a [Player; 2],
-    controls: [(u8, Option<u8>); 2],
+    controls: [(FretMask, Option<u8>); 2],
     now: f64,
     rate: u8,
     color: bool,
 }
+
 impl CouchFrame<'_> {
     fn draw(
         &self,
         out: &mut impl Write,
+        buf: &mut BoardBuf,
         (w, h): (u16, u16),
         only: Option<usize>,
     ) -> io::Result<()> {
@@ -248,12 +279,17 @@ impl CouchFrame<'_> {
             rate,
             color,
         } = *self;
-        write!(
-            out,
-            "\x1b[HCOUCH CO-OP  /  {}   Band: {}   {now:.2}s   Start/P/Esc: pause\x1b[K",
+        buf.panel_line.clear();
+        let _ = write!(
+            buf.panel_line,
+            "COUCH CO-OP / {}  Band: {}  {now:.2}s  P/Esc: pause",
             players[0].game.mode.name(),
             band(players)
-        )?;
+        );
+        out.write_all(b"\x1b[H")?;
+        write_truncated(out, &buf.panel_line, usize::from(w))?;
+        out.write_all(b"\x1b[K")?;
+
         let count = usize::from(h) - 7;
         let width = usize::from(w) / if only.is_some() { 1 } else { 2 };
         for (i, p) in players.iter().enumerate() {
@@ -262,23 +298,36 @@ impl CouchFrame<'_> {
             }
             let col = 1 + if only.is_some() { 0 } else { i * width } + (width - 36) / 2;
             let g = &p.game;
-            write!(
-                out,
-                "\x1b[2;{col}HP{} {:.12} · {}\x1b[K",
-                i + 1,
-                p.device,
-                p.choice
-            )?;
+            // Keep the full track & difficulty legible while guaranteeing no wrap past pane width.
+            buf.panel_line.clear();
+            let choice = p.choice.to_string();
+            let overhead = 6 + choice.chars().count(); // "P1 " + " · " + choice
+            let dev_budget = width.saturating_sub(overhead).min(12);
+            let _ = write!(buf.panel_line, "P{} ", i + 1);
+            for ch in p.device.chars().take(dev_budget) {
+                buf.panel_line.push(ch);
+            }
+            let _ = write!(buf.panel_line, " · {choice}");
+            write!(out, "\x1b[2;{col}H")?;
+            write_truncated(out, &buf.panel_line, width)?;
+            out.write_all(b"\x1b[K")?;
+
             let (held, whammy) = controls[i];
-            // Reuse the solo board glyphs and hit feedback. Position each complete
-            // row explicitly; no newlines at the edge of the terminal.
-            let mut rows = Vec::new();
+            // Reuse the solo board glyphs and hit feedback in a scratch buffer (0 allocs/frame).
+            let mut rows_buf = std::mem::take(&mut buf.couch_row);
+            rows_buf.clear();
             board(
-                &mut rows,
+                &mut rows_buf,
+                buf,
                 &p.notes,
                 now,
-                Some((g, held, "", whammy)),
-                Board {
+                Some(PlayerHud {
+                    game: g,
+                    held,
+                    hint: "",
+                    whammy,
+                }),
+                BoardLayout {
                     color,
                     rows_per_second: rate,
                     count,
@@ -286,10 +335,12 @@ impl CouchFrame<'_> {
                     side: false,
                 },
             )?;
-            for (j, row) in rows.split_inclusive(|b| *b == b'\n').enumerate() {
+            for (j, row) in rows_buf.split_inclusive(|b| *b == b'\n').enumerate() {
                 write!(out, "\x1b[{};{col}H", j + 3)?;
                 out.write_all(row.strip_suffix(b"\n").unwrap_or(row))?;
             }
+            buf.couch_row = rows_buf;
+
             write!(
                 out,
                 "\x1b[{};{col}H{} pts · {} combo · ×{}\x1b[K",
@@ -322,7 +373,7 @@ impl CouchFrame<'_> {
             } else {
                 write!(out, "Timing {:.1}%", g.timing_percent())?;
             }
-            write!(out, "\x1b[K")?;
+            out.write_all(b"\x1b[K")?;
         }
         write!(
             out,
@@ -359,24 +410,30 @@ mod tests {
         players[0].game.score = 50;
         players[1].game.score = 100;
         let mut screen = Vec::new();
+        let mut scratch = BoardBuf::default();
         let frame = CouchFrame {
             players: &players,
-            controls: [(1, None), (2, None)],
+            controls: [(FretMask::from_raw(1), None), (FretMask::from_raw(2), None)],
             now: 1.,
             rate: 20,
             color: false,
         };
-        frame.draw(&mut screen, MIN_SIZE, None).unwrap();
+        frame
+            .draw(&mut screen, &mut scratch, MIN_SIZE, None)
+            .unwrap();
         let screen = String::from_utf8(screen).unwrap();
         assert!(screen.contains("Band: 150"));
         assert!(screen.contains("\x1b[2;1HP1 Keyboard · Lead Guitar · Expert"));
-        assert!(screen.contains("\x1b[2;37HP2 Guitar BT · Rhythm Guitar · Expert"));
+        // P2 header fits within 36 columns without wrapping past column 72.
+        assert!(screen.contains("\x1b[2;37HP2 Guitar B · Rhythm Guitar · Expert"));
         assert!(screen.contains("==▶ (G) [_]") && screen.contains("==▶ [_] (R)"));
         assert!(screen.contains("1H50 pts") && screen.contains("37H100 pts"));
         assert!(!screen.contains('\n'));
         for i in 0..2 {
             let mut single = Vec::new();
-            frame.draw(&mut single, MIN_SIZE, Some(i)).unwrap();
+            frame
+                .draw(&mut single, &mut scratch, MIN_SIZE, Some(i))
+                .unwrap();
             let single = String::from_utf8(single).unwrap();
             assert_eq!(single.contains("Lead Guitar"), i == 0);
             assert_eq!(single.contains("Rhythm Guitar"), i == 1);

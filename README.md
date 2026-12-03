@@ -5,11 +5,15 @@ unpacked Clone Hero or YARG songs and play with a keyboard or guitar controller.
 Play solo, or bring a friend: you can take lead on Expert while they play bass
 on Easy, as long as the song includes both tracks.
 
+**Low on disk space?** [Run a separate song server](server/README.md) and
+stream tracks over HTTP, or keep using a local song folder as before.
+
 ## Play your first song
 
-You'll need a current stable [Rust toolchain](https://rustup.rs/), a C linker,
-and FFmpeg with `ffplay`. On Debian or Raspberry Pi OS, `build-essential` and
-`ffmpeg` provide the linker and audio player.
+You'll need a current stable [Rust toolchain](https://rustup.rs/) (1.89+), a C
+linker, FFmpeg with `ffplay`, and `curl` (for remote song servers). On Debian
+or Raspberry Pi OS, `build-essential`, `ffmpeg`, and `curl` provide those
+tools.
 
 From the repository folder, run:
 
@@ -20,10 +24,13 @@ fretline browse "/path/to/your/songs"
 
 Replace the path with the folder that holds your songs. Fretline remembers it:
 next time, just run `fretline browse`. If the shell can't find `fretline` after
-installation, add `$HOME/.cargo/bin` to your `PATH`.
+installation, add `$HOME/.cargo/bin` to your `PATH`. Run `fretline --help` for
+all commands and environment variables.
 
-1. Type part of an artist or song title to search. Use **↑/↓** and **Enter**
-   (or **strum** and the **green fret**) to select a song.
+1. Type part of an artist or song title to search. Use **↑/↓** (or **PgUp/PgDn**,
+   **Home/End**) and **Enter** — or **strum** and the **green fret** — to select
+   a song. The detail panel shows charted instruments, difficulties, and saved
+   personal bests.
 2. Choose **Solo**, then an instrument and difficulty. You'll only see parts
    that are charted; if there's only one instrument, Fretline skips that step.
 3. Hold the matching frets and strum as the notes reach the **hit line**.

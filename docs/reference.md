@@ -6,12 +6,14 @@ New here? [Install Fretline and play your first song](../README.md#play-your-fir
 
 | Command | What it does |
 | --- | --- |
-| `fretline browse "/path/to/songs"` | Scan a library and remember its location. Omit the folder on later runs. |
+| `fretline browse [folder\|url]` | Scan a local library (and remember its location) or browse a [song server](../server/README.md). Omit the argument on later runs. |
+| `fretline server [url\|off]` | Show, set, or disable the default song server URL. |
 | `fretline inspect "/path/to/song"` | List charted parts, difficulties, note counts, and audio files without changing the song. |
 | `fretline preview "/path/to/song"` | Play the audio and watch the highway without scoring. |
 | `fretline play "/path/to/song" bass medium` | Play a specific track. Omit the part or difficulty to use the interactive picker where applicable. |
 | `fretline calibrate` | Measure and save your timing offset. |
 | `fretline attach --player 2` | Display P2 from a running couch session in another terminal. Input stays on the host. |
+| `fretline --help` / `--version` | Show CLI usage and environment variables, or print the installed version (`-h`, `-V`). |
 
 Direct `play` and `preview` accept `lead`, `bass`, `rhythm`, or `coop`.
 Preview defaults to lead if available, otherwise the first available part in
@@ -25,8 +27,9 @@ fretline play "/path/to/song" lead hard --loop 20 30 3
 
 Loops run at normal speed. Each pass restarts the audio and scores the excerpt
 separately. You can also pause a solo song and select **Practice the last 10
-seconds**. After three passes, the song resumes at the original position with
-its original score. Using practice makes that run ineligible for a personal best.
+seconds**. After three passes (or when resuming from pause), a brief 3-2-1
+countdown plays before the song resumes at the original position with its
+original score. Using practice makes that run ineligible for a personal best.
 
 ## Controllers
 
@@ -52,8 +55,9 @@ In solo play, the keyboard and selected guitar control the same player.
 **To change a binding:** open **Settings → Controller mappings**. Select a
 control with Enter or green; Esc cancels. This is also where you bind optional
 Start, whammy, and star power controls. **Test inputs** shows what the controller
-is sending without moving through menus. To redo the initial mapping, launch
-with `FRETLINE_REMAP=1`. Profiles live under `$XDG_CONFIG_HOME/fretline/controllers`
+is sending (including frets, strums, Start, whammy, and star power) without
+moving through menus. To redo the initial mapping, launch with
+`FRETLINE_REMAP=1`. Profiles live under `$XDG_CONFIG_HOME/fretline/controllers`
 (usually `~/.config/fretline/controllers`).
 
 ## Reading the highway
@@ -93,15 +97,16 @@ and rejected strums are counted separately.
 Complete a solo song without practicing to compare it with your previous best.
 Records are separate by chart content, instrument, difficulty, mode, and scoring
 version. They live in `$XDG_DATA_HOME/fretline/records` (usually
-`~/.local/share/fretline/records`). Failed or interrupted runs don't save a record.
+`~/.local/share/fretline/records`) and appear alongside charted difficulties in
+the library detail panel. Failed or interrupted runs don't save a record.
 
 ## Song compatibility
 
-Each song needs a UTF-8 `notes.chart` or a tick-based `notes.mid`, plus supported
-audio such as `song.ogg` or separate instrument tracks. Fretline prefers
-`notes.chart` when both charts exist. `song.ini` can supply title and artist.
-`inspect` counts a chord as one note and is a useful first check if a song
-appears unavailable.
+Each song needs a UTF-8 `notes.chart` or a tick-based `notes.mid` (matched
+case-insensitively), plus supported audio such as `song.ogg` or separate
+instrument tracks. Fretline prefers `notes.chart` when both charts exist.
+`song.ini` can supply title and artist. `inspect` counts a chord as one note
+and is a useful first check if a song appears unavailable.
 
 Supported five-fret MIDI parts are `PART GUITAR` (also legacy `T1 GEMS`),
 `PART BASS`, `PART RHYTHM`, and `PART GUITAR COOP`. Fretline reads tempo
@@ -112,26 +117,31 @@ Custom `song.ini` HOPO settings aren't implemented.
 One `ffplay` process plays either the song file or the mixed stems: backing,
 guitar, rhythm, bass, keys, drums, vocals, and crowd. A backing file isn't
 required. Album art and preview clips are ignored. A bass audio file alone
-doesn't make bass playable: the chart needs bass notes too.
+doesn't make bass playable: the chart needs bass notes too. Multi-stem resumes
+and loops seek each demuxer close to the target timestamp before trimming so
+starting late in a song stays fast on low-power CPUs.
 
 ## Timing and display
 
 Playback follows the audio clock. If the offset feels consistent but wrong,
-run calibration on your usual output and tap Space or strum along for 12
-seconds. At least eight consistent taps are needed; Esc cancels without saving.
-Recalibrate after switching audio devices.
+run calibration (`fretline calibrate` or **Settings → Calibrate audio timing**,
+which also displays your current offset) on your usual output and tap Space or
+strum along for 12 seconds. At least eight consistent taps are needed; Esc
+cancels without saving. Recalibrate after switching audio devices.
 
 | Setting | Effect |
 | --- | --- |
 | `FRETLINE_OFFSET_MS=40` | Move notes and their scoring windows 40 ms later; a negative value moves them earlier. This won't fix timing drift. |
 | `FRETLINE_SCROLL=25` | Spread the notes apart visually. Range: 8–30 rows/sec; default: 20. Audio speed doesn't change. |
 | `FRETLINE_FPS=30` | Set the redraw target. Range: 15–120; default: 60. You can also save a refresh rate in Settings. |
-| `NO_COLOR=1` | Turn off lane colors while keeping note symbols and text cues. |
+| `NO_COLOR=1` | Turn off lane colors while keeping note symbols and text cues (empty `NO_COLOR=""` keeps colors enabled). |
 
 ## Installation and Raspberry Pi checks
 
 - If audio or calibration won't start, check `ffplay -version` and `ffplay
   -devices`. The FFmpeg build needs `lavfi` for stem mixing and calibration.
+- For remote song servers, `curl` must be on `PATH`. Changing **Settings →
+  Song server** in the library reloads the source immediately.
 - For offline builds, run `cargo fetch --locked` once with internet access,
   then `cargo install --locked --offline --path .` from the checkout. Repeat
   the install command after updating the source, not before every game.

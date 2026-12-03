@@ -1,2 +1,4 @@
 /target/
 /.agents/
+/server/fretline-server
+/server/fretline-mixes/

@@ -1,4 +1,5 @@
 use super::{DIFFICULTIES, Filter, Page, Song};
+use crate::{game::Mode, instrument::Selection};
 use crossterm::{
     cursor::Show,
     execute,
@@ -9,22 +10,26 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint as C, Layout},
     style::{Color, Modifier, Style},
-    widgets::{Block, List, ListState, Paragraph, Wrap},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
-use std::io;
+use std::{fmt::Write as _, io};
 
 pub(super) struct Screen {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    pub color: bool,
 }
+
 impl Screen {
     pub fn open() -> io::Result<Self> {
         let screen = Self {
             terminal: Terminal::new(CrosstermBackend::new(io::stdout()))?,
+            color: crate::color_enabled(),
         };
         execute!(io::stdout(), EnterAlternateScreen)?;
         Ok(screen)
     }
 }
+
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
@@ -38,21 +43,73 @@ pub(super) struct View<'a> {
     pub cursor: usize,
     pub page: Page,
     pub scanning: bool,
+    pub game_mode: Mode,
+    pub color: bool,
     pub status: &'a str,
 }
+
+fn format_details(song: &Song, mode: Mode) -> String {
+    if let Some(issue) = song.issue {
+        return issue.to_owned();
+    }
+    if song.parts.is_empty() {
+        return "Server song · Select to load tracks".into();
+    }
+    let mut out = String::new();
+    for (i, (part, levels)) in song.parts.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let _ = write!(out, "{part}: ");
+        for (j, &lvl) in levels.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(DIFFICULTIES[lvl]);
+            if let Some(hash) = song.hash
+                && let Some(pb) = crate::results::read_best(
+                    hash,
+                    Selection {
+                        part: *part,
+                        level: lvl,
+                    },
+                    mode,
+                )
+            {
+                let _ = write!(out, " ({pb})");
+            }
+        }
+    }
+    out
+}
+
+fn format_compact_details(song: &Song) -> String {
+    if let Some(issue) = song.issue {
+        return issue.to_owned();
+    }
+    if song.parts.is_empty() {
+        return "Server song · Select to load tracks".into();
+    }
+    song.parts
+        .iter()
+        .map(|(part, _)| part.to_string())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 impl View<'_> {
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
         let [head, search, body, footer] =
             Layout::vertical([C::Length(1), C::Length(3), C::Min(3), C::Length(3)]).areas(area);
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let accent = if std::env::var_os("NO_COLOR").is_some() {
-            bold
-        } else {
+        let accent = if self.color {
             bold.fg(Color::Cyan)
+        } else {
+            bold
         };
         let title = format!(
-            " FRETLINE  /  LIBRARY    {} / {}   {}{}",
+            " FRETLINE  /  LIBRARY    {} / {}   {}   [{}]{}",
             self.visible.len(),
             self.songs.len(),
             if self.filter.playable {
@@ -60,6 +117,7 @@ impl View<'_> {
             } else {
                 "All songs"
             },
+            self.game_mode.name(),
             if self.scanning { " · Scanning…" } else { "" }
         );
         f.render_widget(Paragraph::new(title).style(accent), head);
@@ -85,25 +143,20 @@ impl View<'_> {
             search,
         );
         let selected = self.visible.get(self.cursor).map(|&i| &self.songs[i]);
-        let details = selected.map_or_else(String::new, |s| {
-            s.issue.map(str::to_string).unwrap_or_else(|| {
-                s.parts
-                    .iter()
-                    .map(|(part, _)| part.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            })
-        });
         let (list, detail) = if area.width >= 76 {
-            let [l, r] = Layout::horizontal([C::Percentage(62), C::Percentage(38)]).areas(body);
-            (l, r)
+            Layout::horizontal([C::Percentage(62), C::Percentage(38)])
+                .areas::<2>(body)
+                .into()
         } else {
-            let [l, r] = Layout::vertical([C::Min(2), C::Length(1)]).areas(body);
-            (l, r)
+            Layout::vertical([C::Min(2), C::Length(1)])
+                .areas::<2>(body)
+                .into()
         };
-        let (items, pos, caption) = if let Page::Mode(i) = self.page {
+        let (items, pos, caption): (Vec<ListItem<'_>>, usize, String) = if let Page::Mode(i) =
+            self.page
+        {
             (
-                vec!["Solo".into(), "Couch co-op".into()],
+                vec![ListItem::new("Solo"), ListItem::new("Couch co-op")],
                 i,
                 " Choose how to play ".into(),
             )
@@ -112,34 +165,37 @@ impl View<'_> {
             (
                 levels
                     .iter()
-                    .map(|&i| DIFFICULTIES[i].to_owned())
-                    .collect::<Vec<_>>(),
+                    .map(|&i| ListItem::new(DIFFICULTIES[i]))
+                    .collect(),
                 cursor,
                 format!(" {part} · Choose difficulty "),
             )
         } else if let (Page::Instrument(i), Some(s)) = (self.page, selected) {
             (
-                s.parts.iter().map(|(part, _)| part.to_string()).collect(),
+                s.parts
+                    .iter()
+                    .map(|(part, _)| ListItem::new(part.to_string()))
+                    .collect(),
                 i,
                 " Choose instrument ".into(),
             )
         } else {
-            let page = usize::from(list.height.saturating_sub(2)).max(1);
+            let page_rows = usize::from(list.height.saturating_sub(2)).max(1);
             let start = self
                 .cursor
-                .saturating_sub(page / 2)
-                .min(self.visible.len().saturating_sub(page));
+                .saturating_sub(page_rows / 2)
+                .min(self.visible.len().saturating_sub(page_rows));
             (
                 self.visible
                     .iter()
                     .skip(start)
-                    .take(page)
+                    .take(page_rows)
                     .map(|&i| {
                         let s = &self.songs[i];
                         if s.issue.is_some() {
-                            format!("{}  [unavailable]", s.title)
+                            ListItem::new(format!("{}  [unavailable]", s.title))
                         } else {
-                            s.title.clone()
+                            ListItem::new(s.title.as_str())
                         }
                     })
                     .collect(),
@@ -172,6 +228,7 @@ impl View<'_> {
         }
         if area.width >= 76 {
             let name = selected.map_or("", |s| s.title.as_str());
+            let details = selected.map_or_else(String::new, |s| format_details(s, self.game_mode));
             f.render_widget(
                 Paragraph::new(format!("{name}\n\n{details}"))
                     .block(Block::bordered().title(" Selected song "))
@@ -179,11 +236,12 @@ impl View<'_> {
                 detail,
             );
         } else {
+            let details = selected.map_or_else(String::new, format_compact_details);
             f.render_widget(Paragraph::new(details), detail);
         }
         f.render_widget(
             Paragraph::new(format!(
-                "{}\nF4: couch co-op   Enter/green: select   ↑↓/strum: move   Esc/red: back   F2/Blue: settings   F3/Yellow: filter",
+                "{}\nF4: couch co-op   Enter/green: select   ↑↓/PgUp/PgDn/strum: move   Esc/red: back   F2/Blue: settings   F3/Yellow: filter",
                 self.status
             ))
             .wrap(Wrap { trim: true }),

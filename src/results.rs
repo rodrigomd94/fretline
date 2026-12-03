@@ -1,10 +1,14 @@
-use crate::{DIFFICULTIES, Instrument, game::Mode, input::Inputs, instrument::Selection};
+use crate::{
+    DIFFICULTIES, Instrument,
+    game::Mode,
+    input::Inputs,
+    instrument::{FretMask, Selection},
+};
 use crossterm::event::KeyCode;
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub struct ResultCard {
@@ -20,16 +24,7 @@ pub struct ResultCard {
 
 // Identify chart contents rather than a machine-specific library path. Version
 // the rules so future multiplier/star-power changes don't compete with these PBs.
-pub fn key(dir: &Path, choice: Selection, mode: Mode) -> io::Result<String> {
-    let chart = dir.join("notes.chart");
-    let bytes = fs::read(if chart.is_file() {
-        chart
-    } else {
-        dir.join("notes.mid")
-    })?;
-    let hash = bytes.iter().fold(0xcbf29ce484222325_u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    });
+pub fn key_from_hash(hash: u64, choice: Selection, mode: Mode) -> String {
     let version = if mode == Mode::Standard { "v3" } else { "v1" };
     // Lead is the original record format; leave those filenames untouched.
     let prefix = match choice.part {
@@ -39,9 +34,20 @@ pub fn key(dir: &Path, choice: Selection, mode: Mode) -> io::Result<String> {
         Instrument::Coop => "coop-",
     };
     let difficulty = DIFFICULTIES[choice.level];
-    Ok(format!(
-        "{version}-{hash:016x}-{prefix}{difficulty}-{}",
-        mode.name()
+    format!("{version}-{hash:016x}-{prefix}{difficulty}-{}", mode.name())
+}
+
+#[cfg(test)]
+pub fn key(dir: &Path, choice: Selection, mode: Mode) -> io::Result<String> {
+    let files = crate::chart::SongFiles::from_dir(dir)?;
+    let path = files
+        .chart_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing chart"))?;
+    let bytes = fs::read(path)?;
+    Ok(key_from_hash(
+        crate::chart::content_hash(&bytes),
+        choice,
+        mode,
     ))
 }
 
@@ -51,6 +57,14 @@ fn record_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .map(|p| p.join("fretline/records"))
+}
+
+pub fn read_best(hash: u64, choice: Selection, mode: Mode) -> Option<u64> {
+    let root = record_dir()?;
+    let key = key_from_hash(hash, choice, mode);
+    fs::read_to_string(root.join(key))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 fn update(root: &Path, key: &str, points: u64) -> io::Result<Option<u64>> {
@@ -68,40 +82,31 @@ fn update(root: &Path, key: &str, points: u64) -> io::Result<Option<u64>> {
         Err(e) => return Err(e),
     };
     if previous.is_none_or(|p| points > p) {
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, points.to_string())?;
-        fs::rename(tmp, path)?;
+        crate::atomic_write(&path, points.to_string().as_bytes())?;
     }
     Ok(previous)
 }
 
 #[test]
 fn records_are_content_difficulty_and_mode_specific_and_never_decrease() {
-    let root = std::env::temp_dir().join(format!(
-        "fretline-pb-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     let chart = root.join("notes.chart");
     fs::write(&chart, "chart one").unwrap();
     let hard = Selection {
         part: Instrument::Lead,
         level: 2,
     };
-    let k = key(&root, hard, Mode::Standard).unwrap();
+    let k = key(root, hard, Mode::Standard).unwrap();
     assert_ne!(
         k,
-        key(&root, Selection { level: 3, ..hard }, Mode::Standard).unwrap()
+        key(root, Selection { level: 3, ..hard }, Mode::Standard).unwrap()
     );
-    assert_ne!(k, key(&root, hard, Mode::Accuracy).unwrap());
+    assert_ne!(k, key(root, hard, Mode::Accuracy).unwrap());
     assert_ne!(
         k,
         key(
-            &root,
+            root,
             Selection {
                 part: Instrument::Bass,
                 ..hard
@@ -111,12 +116,11 @@ fn records_are_content_difficulty_and_mode_specific_and_never_decrease() {
         .unwrap()
     );
     fs::write(chart, "chart two").unwrap();
-    assert_ne!(k, key(&root, hard, Mode::Standard).unwrap());
-    assert_eq!(update(&root, &k, 50).unwrap(), None);
-    assert_eq!(update(&root, &k, 40).unwrap(), Some(50));
-    assert_eq!(update(&root, &k, 80).unwrap(), Some(50));
-    assert_eq!(update(&root, &k, 80).unwrap(), Some(80));
-    fs::remove_dir_all(root).unwrap();
+    assert_ne!(k, key(root, hard, Mode::Standard).unwrap());
+    assert_eq!(update(root, &k, 50).unwrap(), None);
+    assert_eq!(update(root, &k, 40).unwrap(), Some(50));
+    assert_eq!(update(root, &k, 80).unwrap(), Some(50));
+    assert_eq!(update(root, &k, 80).unwrap(), Some(80));
 }
 
 pub fn screen(
@@ -149,43 +153,55 @@ pub fn screen(
             Err(e) => format!("Record not saved: {e}"),
         }
     };
-    println!(
-        "\x1b[2J\x1b[HFRETLINE / {}   {} · {heading}\n\nScore          {} pts\nNotes hit      {} / {} ({:.2}%)\nTiming accuracy {:.2}%\nBest combo     {}\n\n{record}\n\nGreen / Enter: Retry     Red / Esc: {}",
-        if card.failed {
-            "SONG FAILED"
-        } else {
-            "RESULTS"
-        },
-        card.mode.name(),
-        card.points,
-        card.hits,
-        card.hits + card.misses,
-        100. * card.hits as f64 / (card.hits + card.misses).max(1) as f64,
-        card.timing,
-        card.best,
-        if library { "Back to library" } else { "Finish" }
-    );
-    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut redraw = true;
     loop {
+        if redraw {
+            let mut out = io::stdout().lock();
+            write!(
+                out,
+                "\x1b[HFRETLINE / {}   {} · {heading}\x1b[K\n\x1b[K\nScore           {} pts\x1b[K\nNotes hit       {} / {} ({:.2}%)\x1b[K\nTiming accuracy {:.2}%\x1b[K\nBest combo      {}\x1b[K\n\x1b[K\n{record}\x1b[K\n\x1b[K\nGreen / Enter: Retry     Red / Esc: {}\x1b[K\x1b[J",
+                if card.failed {
+                    "SONG FAILED"
+                } else {
+                    "RESULTS"
+                },
+                card.mode.name(),
+                card.points,
+                card.hits,
+                card.hits + card.misses,
+                100. * card.hits as f64 / (card.hits + card.misses).max(1) as f64,
+                card.timing,
+                card.best,
+                if library { "Back to library" } else { "Finish" }
+            )
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
         let mut choice = None;
-        let keys = inputs
+        let batch = inputs
             .events(true, |_, before, held, _| {
-                if held & !before & 2 != 0 {
+                let press = held.rising_edges(before);
+                if press.contains(FretMask::RED) {
                     choice = Some(false);
-                } else if held & !before & 1 != 0 {
+                } else if press.contains(FretMask::GREEN) {
                     choice = Some(true);
                 }
             })
             .map_err(|e| e.to_string())?;
-        if inputs.quit || keys.contains(&KeyCode::Esc) {
+        if inputs.quit || batch.keys.contains(&KeyCode::Esc) {
             return Ok(false);
         }
-        if keys.contains(&KeyCode::Enter) {
+        if batch.keys.contains(&KeyCode::Enter) {
             return Ok(true);
         }
         if let Some(retry) = choice {
             return Ok(retry);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        if batch.resized {
+            redraw = true;
+        } else {
+            inputs.wait(None);
+        }
     }
 }

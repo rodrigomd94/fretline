@@ -1,6 +1,13 @@
+use crate::instrument::FretMask;
 use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, PipeWriter, Read, Write},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -75,6 +82,13 @@ impl Event {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WhammyAxis {
+    axis: u8,
+    rest: i16,
+    dir: i16,
+}
+
 fn device() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("FRETLINE_JOYSTICK") {
         return Ok(path.into());
@@ -127,8 +141,9 @@ fn device() -> io::Result<PathBuf> {
 pub struct Guitar {
     path: PathBuf,
     name: String,
-    _life: std::sync::Arc<()>,
-    controls: Vec<Control>,
+    _stop: PipeWriter,
+    wake_rx: Option<UnixStream>,
+    controls: [Control; 7],
     down: [bool; 7],
     extras: Extras,
     rx: Receiver<(Instant, Event)>,
@@ -138,8 +153,8 @@ pub struct Guitar {
 struct Extras {
     profile: Option<PathBuf>,
     start: Option<u8>,
-    whammy: Option<(u8, i16, i16)>, // axis, resting value, pressed direction
-    axes: std::collections::BTreeMap<u8, i16>,
+    whammy: Option<WhammyAxis>,
+    axes: BTreeMap<u8, i16>,
     start_down: bool,
     start_edge: bool,
     power: Option<u8>,
@@ -148,9 +163,10 @@ struct Extras {
 }
 
 impl Extras {
-    fn load(profile: Option<PathBuf>) -> Self {
+    fn load(profile: Option<PathBuf>, initial_axes: BTreeMap<u8, i16>) -> Self {
         let mut s = Self {
             profile,
+            axes: initial_axes,
             ..Default::default()
         };
         if let Some(p) = &s.profile {
@@ -163,20 +179,21 @@ impl Extras {
             if let Ok(text) = fs::read_to_string(p.with_extension("whammy")) {
                 let mut v = text.split_whitespace();
                 s.whammy = (|| {
-                    Some((
-                        v.next()?.parse().ok()?,
-                        v.next()?.parse().ok()?,
-                        match v.next()? {
+                    Some(WhammyAxis {
+                        axis: v.next()?.parse().ok()?,
+                        rest: v.next()?.parse().ok()?,
+                        dir: match v.next()? {
                             "1" => 1,
                             "-1" => -1,
                             _ => return None,
                         },
-                    ))
+                    })
                 })();
             }
         }
         s
     }
+
     fn update(&mut self, e: Event) {
         if e.kind & 0x7f == 1 && self.power == Some(e.number) {
             let down = e.value != 0;
@@ -192,14 +209,19 @@ impl Extras {
             self.start_down = down;
         }
     }
+
     fn amount(&self) -> u8 {
-        let Some((axis, rest, dir)) = self.whammy else {
+        let Some(WhammyAxis { axis, rest, dir }) = self.whammy else {
             return 0;
         };
-        let rest = i32::from(rest);
-        let current = i32::from(self.axes.get(&axis).copied().unwrap_or(rest as i16));
-        let span = if dir > 0 { 32767 - rest } else { rest + 32768 };
-        (((current - rest) * i32::from(dir) * 100) / span.max(1)).clamp(0, 100) as u8
+        let rest_i32 = i32::from(rest);
+        let current = i32::from(self.axes.get(&axis).copied().unwrap_or(rest));
+        let span = if dir > 0 {
+            32767 - rest_i32
+        } else {
+            rest_i32 + 32768
+        };
+        (((current - rest_i32) * i32::from(dir) * 100) / span.max(1)).clamp(0, 100) as u8
     }
 }
 
@@ -259,27 +281,32 @@ fn profile_path(device: &Path) -> Option<PathBuf> {
     Some(root.join("controllers").join(name))
 }
 
-fn encode(controls: &[Control]) -> String {
+fn encode(controls: &[Control; 7]) -> String {
     let mut text = String::from("fretline-v1\n");
     for c in controls {
-        text += &match c {
-            Control::Button(n) => format!("button {n}\n"),
-            Control::Axis(n, sign) => format!("axis {n} {sign}\n"),
-        };
+        match c {
+            Control::Button(n) => {
+                let _ = writeln!(text, "button {n}");
+            }
+            Control::Axis(n, sign) => {
+                let _ = writeln!(text, "axis {n} {sign}");
+            }
+        }
     }
     text
 }
 
-fn decode(text: &str) -> Option<Vec<Control>> {
+fn decode(text: &str) -> Option<[Control; 7]> {
     let mut lines = text.lines();
     if lines.next()? != "fretline-v1" {
         return None;
     }
-    let mut controls = Vec::new();
+    let mut controls = Vec::with_capacity(7);
     for line in lines {
-        let c = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["button", n] => Control::Button(n.parse().ok()?),
-            ["axis", n, s @ ("1" | "-1")] if controls.len() >= 5 => {
+        let mut parts = line.split_whitespace();
+        let c = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("button"), Some(n), None, None) => Control::Button(n.parse().ok()?),
+            (Some("axis"), Some(n), Some(s @ ("1" | "-1")), None) if controls.len() >= 5 => {
                 Control::Axis(n.parse().ok()?, s.parse().ok()?)
             }
             _ => return None,
@@ -289,7 +316,7 @@ fn decode(text: &str) -> Option<Vec<Control>> {
         }
         controls.push(c);
     }
-    (controls.len() == 7).then_some(controls)
+    controls.try_into().ok()
 }
 
 impl Guitar {
@@ -322,32 +349,42 @@ impl Guitar {
                 }
             }
         });
+        let mut initial_axes = BTreeMap::new();
         let controls = if let Some(controls) = saved {
             controls
         } else {
             eprintln!("Release all controls, then follow the prompts.");
-            let mut controls = Vec::new();
+            let mut list = Vec::with_capacity(7);
             for label in &LABELS[..7] {
                 eprintln!("Press and release {label}");
                 loop {
                     let event = Event::read(&mut file)?;
+                    // Preserve resting axis values (including JS_EVENT_INIT) so Whammy
+                    // can be mapped immediately in the same session.
+                    if event.kind & 0x7f == 2 {
+                        initial_axes.insert(event.number, event.value);
+                    }
                     if let Some(c) = event.pressed()
-                        && (controls.len() >= 5 || matches!(c, Control::Button(_)))
-                        && !controls.contains(&c)
+                        && (list.len() >= 5 || matches!(c, Control::Button(_)))
+                        && !list.contains(&c)
                     {
-                        while Event::read(&mut file)?.state(c) != Some(false) {}
-                        controls.push(c);
+                        loop {
+                            let rel = Event::read(&mut file)?;
+                            if rel.kind & 0x7f == 2 {
+                                initial_axes.insert(rel.number, rel.value);
+                            }
+                            if rel.state(c) == Some(false) {
+                                break;
+                            }
+                        }
+                        list.push(c);
                         break;
                     }
                 }
             }
+            let controls: [Control; 7] = list.try_into().unwrap();
             if let Some(p) = &profile {
-                let result = fs::create_dir_all(p.parent().unwrap()).and_then(|()| {
-                    let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
-                    fs::write(&tmp, encode(&controls))?;
-                    fs::rename(tmp, p)
-                });
-                match result {
+                match crate::atomic_write(p, encode(&controls).as_bytes()) {
                     Ok(()) => eprintln!("Saved bindings: {}", p.display()),
                     Err(e) => eprintln!("Cannot save bindings (playing with this mapping): {e}"),
                 }
@@ -356,11 +393,22 @@ impl Guitar {
             }
             controls
         };
-        Self::start_reader(file, path, profile, controls)
+        Self::start_reader(file, path, profile, controls, initial_axes)
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn wake_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.wake_rx.as_ref().map(AsFd::as_fd)
+    }
+
+    pub fn drain_wake(&mut self) {
+        if let Some(rx) = &mut self.wake_rx {
+            let mut buf = [0u8; 64];
+            while matches!(rx.read(&mut buf), Ok(n) if n > 0) {}
+        }
     }
 
     // The lobby only opens mapped joydev nodes; never run mapping prompts
@@ -392,8 +440,8 @@ impl Guitar {
             let Some(controls) = fs::read_to_string(&profile).ok().and_then(|s| decode(&s)) else {
                 continue;
             };
-            if let Ok(g) =
-                File::open(&path).and_then(|f| Self::start_reader(f, path, Some(profile), controls))
+            if let Ok(g) = File::open(&path)
+                .and_then(|f| Self::start_reader(f, path, Some(profile), controls, BTreeMap::new()))
             {
                 found.push(g);
             }
@@ -405,10 +453,10 @@ impl Guitar {
         mut file: File,
         path: PathBuf,
         profile: Option<PathBuf>,
-        controls: Vec<Control>,
+        controls: [Control; 7],
+        initial_axes: BTreeMap<u8, i16>,
     ) -> io::Result<Self> {
-        use nix::poll::{PollFd, PollFlags, poll};
-        use std::os::fd::AsFd;
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
         let path = path.canonicalize()?;
         let name = path
             .file_name()
@@ -425,30 +473,50 @@ impl Guitar {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Guitar".into());
         let (tx, rx) = mpsc::channel();
-        let life = std::sync::Arc::new(());
-        let live = std::sync::Arc::downgrade(&life);
+        let (stop_rx, stop_tx) = io::pipe()?;
+        let (wake_rx, mut wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
         thread::spawn(move || {
-            while live.strong_count() != 0 {
-                match poll(&mut [PollFd::new(file.as_fd(), PollFlags::POLLIN)], 250u16) {
-                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+            loop {
+                let mut fds = [
+                    PollFd::new(file.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(stop_rx.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Err(nix::errno::Errno::EINTR) => continue,
                     Err(_) => break,
                     Ok(_) => {}
                 }
+                if fds[1]
+                    .revents()
+                    .is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP))
+                {
+                    break;
+                }
+                if !fds[0].revents().is_some_and(|r| {
+                    r.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP)
+                }) {
+                    continue;
+                }
                 let Ok(event) = Event::read(&mut file) else {
+                    let _ = wake_tx.write(&[1]);
                     break;
                 };
                 if tx.send((Instant::now(), event)).is_err() {
                     break;
                 }
+                let _ = wake_tx.write(&[1]);
             }
         });
         Ok(Self {
             path,
             name,
-            _life: life,
+            _stop: stop_tx,
+            wake_rx: Some(wake_rx),
             controls,
             down: [false; 7],
-            extras: Extras::load(profile),
+            extras: Extras::load(profile, initial_axes),
             rx,
         })
     }
@@ -456,12 +524,15 @@ impl Guitar {
     pub fn whammy(&self) -> u8 {
         self.extras.amount()
     }
+
     pub fn mapped_whammy(&self) -> Option<u8> {
         self.extras.whammy.map(|_| self.whammy())
     }
+
     pub fn take_start(&mut self) -> bool {
         std::mem::take(&mut self.extras.start_edge)
     }
+
     pub fn take_power(&mut self) -> bool {
         std::mem::take(&mut self.extras.power_edge)
     }
@@ -488,7 +559,7 @@ impl Guitar {
         rows.push((
             self.extras
                 .whammy
-                .map(|(n, rest, dir)| format!("Axis {n} ({dir:+}, rest {rest})"))
+                .map(|w| format!("Axis {} ({:+}, rest {})", w.axis, w.dir, w.rest))
                 .unwrap_or_else(|| "Not mapped".into()),
             format!("{}%", self.whammy()),
         ));
@@ -550,21 +621,20 @@ impl Guitar {
                     self.down[i] = d;
                 }
             }
-            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             if row < 7
                 && let Some(c) = e.pressed()
             {
                 if row < 5 && !matches!(c, Control::Button(_)) {
                     continue;
                 }
-                if matches!(c,Control::Button(n) if Some(n)==self.extras.start || Some(n)==self.extras.power)
-                    || matches!(c,Control::Axis(n,_) if self.extras.whammy.is_some_and(|(axis,_,_)|axis==n))
+                if matches!(c, Control::Button(n) if Some(n) == self.extras.start || Some(n) == self.extras.power)
+                    || matches!(c, Control::Axis(n, _) if self.extras.whammy.is_some_and(|w| w.axis == n))
                 {
                     return Ok(
                         "Already assigned to Start, Star power or Whammy; nothing changed.".into(),
                     );
                 }
-                let mut new = self.controls.clone();
+                let mut new = self.controls;
                 let mut msg = format!("{} mapped to {}.", LABELS[row], c.label());
                 if let Some(other) = new.iter().position(|old| *old == c) {
                     if other < 5 && !matches!(new[row], Control::Button(_)) {
@@ -577,10 +647,7 @@ impl Guitar {
                 } else {
                     new[row] = c;
                 }
-                let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-                fs::write(&tmp, encode(&new))
-                    .and_then(|()| fs::rename(tmp, &path))
-                    .map_err(|e| e.to_string())?;
+                crate::atomic_write(&path, encode(&new).as_bytes()).map_err(|e| e.to_string())?;
                 self.controls = new;
                 self.down = [false; 7];
                 self.down[row] = true;
@@ -601,7 +668,8 @@ impl Guitar {
                         "Button already assigned to another action; nothing changed.".into(),
                     );
                 }
-                fs::write(&path, format!("{n}\n")).map_err(|e| e.to_string())?;
+                crate::atomic_write(&path, format!("{n}\n").as_bytes())
+                    .map_err(|e| e.to_string())?;
                 if row == 9 {
                     self.extras.power = Some(n);
                     self.extras.power_edge = false;
@@ -619,25 +687,30 @@ impl Guitar {
                 && !self
                     .controls
                     .iter()
-                    .any(|c| matches!(c,Control::Axis(n,_) if *n==e.number))
+                    .any(|c| matches!(c, Control::Axis(n, _) if *n == e.number))
             {
                 let delta = i32::from(e.value) - i32::from(rest);
                 if delta.abs() >= 8192 {
                     let dir = delta.signum() as i16;
-                    fs::write(&path, format!("{} {rest} {dir}\n", e.number))
+                    crate::atomic_write(&path, format!("{} {rest} {dir}\n", e.number).as_bytes())
                         .map_err(|e| e.to_string())?;
-                    self.extras.whammy = Some((e.number, rest, dir));
+                    self.extras.whammy = Some(WhammyAxis {
+                        axis: e.number,
+                        rest,
+                        dir,
+                    });
                     return Ok("Whammy axis mapped.".into());
                 }
             }
         }
     }
 
-    pub fn held(&self) -> u8 {
-        self.down[..5]
+    pub fn held(&self) -> FretMask {
+        let bits = self.down[..5]
             .iter()
             .enumerate()
-            .fold(0, |mask, (i, down)| mask | (u8::from(*down) << i))
+            .fold(0u8, |mask, (i, down)| mask | (u8::from(*down) << i));
+        FretMask::from_raw(bits)
     }
 
     pub fn strum_direction(&self) -> Option<bool> {
@@ -649,13 +722,17 @@ impl Guitar {
     }
 
     // Before/after fret masks and, for strum edges, the direction (true = down).
+    // Returns whether any raw joystick event was processed.
     pub fn events(
         &mut self,
-        mut input: impl FnMut(Instant, u8, u8, Option<bool>),
-    ) -> io::Result<()> {
+        mut input: impl FnMut(Instant, FretMask, FretMask, Option<bool>),
+    ) -> io::Result<bool> {
+        let mut saw_any = false;
+        self.drain_wake();
         loop {
             match self.rx.try_recv() {
                 Ok((when, event)) => {
+                    saw_any = true;
                     self.extras.update(event);
                     let before = self.held();
                     let mut edge = None;
@@ -671,7 +748,7 @@ impl Guitar {
                         input(when, before, self.held(), edge);
                     }
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => return Ok(saw_any),
                 Err(TryRecvError::Disconnected) => {
                     return Err(io::Error::other("guitar disconnected"));
                 }
@@ -683,11 +760,16 @@ impl Guitar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn optional_controls_ignore_init_and_normalize_inverted_axis() {
         let mut x = Extras {
             start: Some(9),
-            whammy: Some((3, 32767, -1)),
+            whammy: Some(WhammyAxis {
+                axis: 3,
+                rest: 32767,
+                dir: -1,
+            }),
             ..Default::default()
         };
         x.update(Event {
@@ -734,29 +816,43 @@ mod tests {
         assert!(bluetooth_id("0003", "AA:bb:00:01:02:03").is_none());
         assert!(bluetooth_id("0005", "../not-an-address").is_none());
     }
+
     #[test]
     fn profiles_round_trip_both_hat_directions_and_reject_bad_maps() {
-        let controls: Vec<_> = (0..5)
-            .map(Control::Button)
-            .chain([Control::Axis(7, -1), Control::Axis(7, 1)])
-            .collect();
+        let controls: [Control; 7] = [
+            Control::Button(0),
+            Control::Button(1),
+            Control::Button(2),
+            Control::Button(3),
+            Control::Button(4),
+            Control::Axis(7, -1),
+            Control::Axis(7, 1),
+        ];
         let text = encode(&controls);
         assert_eq!(decode(&text), Some(controls));
         assert!(decode(&text.replace("button 2", "button 1")).is_none());
         assert!(decode(&text.replace("axis 7 -1", "axis 7 0")).is_none());
         assert!(decode("fretline-v1\nbutton 1\n").is_none());
     }
+
     #[test]
     fn hat_directions_do_not_double_strum_or_lose_chords() {
         let (tx, rx) = mpsc::channel();
-        let controls = (0..5)
-            .map(Control::Button)
-            .chain([Control::Axis(7, -1), Control::Axis(7, 1)])
-            .collect();
+        let (_stop_rx, stop_tx) = io::pipe().unwrap();
+        let controls = [
+            Control::Button(0),
+            Control::Button(1),
+            Control::Button(2),
+            Control::Button(3),
+            Control::Button(4),
+            Control::Axis(7, -1),
+            Control::Axis(7, 1),
+        ];
         let mut guitar = Guitar {
             path: PathBuf::new(),
             name: "test".into(),
-            _life: std::sync::Arc::new(()),
+            _stop: stop_tx,
+            wake_rx: None,
             controls,
             down: [false; 7],
             extras: Extras::default(),
@@ -785,7 +881,7 @@ mod tests {
         guitar
             .events(|_, _, mask, edge| {
                 if edge.is_some() {
-                    strums.push(mask)
+                    strums.push(mask.raw())
                 }
             })
             .unwrap();

@@ -1,11 +1,12 @@
 //! Read named five-fret MIDI parts into chart ticks on one conductor timeline.
-use crate::{Chart, Instrument, Metadata, Parts, Timing, Track};
+use super::{Chart, Metadata, Timing, Track, content_hash, mark_star, playable_parts_list};
+use crate::instrument::{FretMask, Instrument, LANE_SLOTS, OPEN_LANE, OPEN_SLOT, Parts, lane_slot};
 use midly::{Format, MetaMessage, MidiMessage, Smf, TrackEventKind};
 use std::collections::BTreeMap;
 
 fn lane(key: u8, enhanced: bool) -> Option<(usize, usize)> {
     if enhanced && matches!(key, 59 | 71 | 83 | 95) {
-        return Some((((key - 59) / 12).into(), 7));
+        return Some((((key - 59) / 12).into(), OPEN_LANE));
     }
     let rel = key.checked_sub(60)?;
     let (level, lane) = (rel / 12, rel % 12);
@@ -58,9 +59,9 @@ impl Phrase {
                     Mark::Tap => gem.tap = true,
                     Mark::Open => {
                         let duration = *gem.lengths.iter().max().unwrap();
-                        gem.mask = 128;
-                        gem.lengths = [0; 8];
-                        gem.lengths[7] = duration;
+                        gem.mask = FretMask::OPEN;
+                        gem.lengths = [0; LANE_SLOTS];
+                        gem.lengths[OPEN_SLOT] = duration;
                     }
                 }
             }
@@ -68,7 +69,21 @@ impl Phrase {
     }
 }
 
-pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
+/// Small linear-search map for active MIDI notes/SysEx (polyphony is <= 8 entries).
+fn insert_small<K: PartialEq>(list: &mut Vec<(K, u64)>, key: K, tick: u64) {
+    if let Some((_, val)) = list.iter_mut().find(|(k, _)| *k == key) {
+        *val = tick;
+    } else {
+        list.push((key, tick));
+    }
+}
+
+fn remove_small<K: PartialEq>(list: &mut Vec<(K, u64)>, key: &K) -> Option<u64> {
+    let pos = list.iter().position(|(k, _)| k == key)?;
+    Some(list.swap_remove(pos).1)
+}
+
+fn parse_header(bytes: &[u8]) -> Result<(Smf<'_>, u32), String> {
     let smf = Smf::parse(bytes).map_err(|e| format!("invalid notes.mid: {e}"))?;
     if smf.header.format == Format::Sequential {
         return Err("sequential MIDI tracks are unsupported".into());
@@ -80,24 +95,77 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
     if resolution == 0 {
         return Err("invalid MIDI resolution".into());
     }
+    Ok((smf, resolution))
+}
+
+/// Lightweight MIDI scan for library browsing: validates header/tempos and checks
+/// playable five-fret difficulties without constructing track `BTreeMap`s.
+pub fn scan(bytes: &[u8]) -> Result<Vec<(Instrument, Vec<usize>)>, String> {
+    let (smf, _) = parse_header(bytes)?;
+    let mut playable = [[false; 4]; 4];
+    for events in smf.tracks {
+        let part = events.iter().find_map(|e| match e.kind {
+            TrackEventKind::Meta(MetaMessage::TrackName(name)) => Instrument::from_midi(name),
+            _ => None,
+        });
+        let enhanced = part.is_some()
+            && events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    TrackEventKind::Meta(MetaMessage::Text(
+                        b"[ENHANCED_OPENS]" | b"ENHANCED_OPENS"
+                    ))
+                )
+            });
+        for e in events {
+            match e.kind {
+                TrackEventKind::Meta(MetaMessage::Tempo(us)) if us.as_int() == 0 => {
+                    return Err("invalid zero MIDI tempo".into());
+                }
+                TrackEventKind::Midi {
+                    message: MidiMessage::NoteOn { key, vel },
+                    ..
+                } if vel.as_int() != 0
+                    && let Some(p) = part
+                    && let Some((level, _)) = lane(key.as_int(), enhanced) =>
+                {
+                    playable[p.index()][level] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(playable_parts_list(&playable))
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
+    let (smf, resolution) = parse_header(bytes)?;
     let mut parts = Parts::new();
     let mut tempos = BTreeMap::from([(0, 0.5)]);
+    let mut sys_starts: Vec<((u8, u8), u64)> = Vec::new();
+    let mut active: Vec<((u8, u8), u64)> = Vec::new();
+    let mut phrases = Vec::new();
+    let mut star = Vec::new();
+
     for events in smf.tracks {
         let part = events.iter().find_map(|e| match e.kind {
             TrackEventKind::Meta(MetaMessage::TrackName(name)) => Instrument::from_midi(name),
             _ => None,
         });
         let mut levels = part.map(|p| parts.entry(p).or_default());
-        let enhanced = events.iter().any(|e| {
-            matches!(
-                e.kind,
-                TrackEventKind::Meta(MetaMessage::Text(b"[ENHANCED_OPENS]" | b"ENHANCED_OPENS"))
-            )
-        });
-        let mut phrases = Vec::new();
-        let mut star = Vec::new();
-        let mut sys_starts = BTreeMap::new();
-        let mut active = BTreeMap::new();
+        let enhanced = levels.is_some()
+            && events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    TrackEventKind::Meta(MetaMessage::Text(
+                        b"[ENHANCED_OPENS]" | b"ENHANCED_OPENS"
+                    ))
+                )
+            });
+        phrases.clear();
+        star.clear();
+        sys_starts.clear();
+        active.clear();
         let mut tick = 0u64;
         for e in events {
             tick += u64::from(e.delta.as_int());
@@ -121,8 +189,8 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
                     ],
                 ) if levels.is_some() => {
                     if *value == 1 {
-                        sys_starts.insert((*level, *code), tick);
-                    } else if let Some(start) = sys_starts.remove(&(*level, *code)) {
+                        insert_small(&mut sys_starts, (*level, *code), tick);
+                    } else if let Some(start) = remove_small(&mut sys_starts, &(*level, *code)) {
                         // Phase Shift tap includes the end tick; open excludes it.
                         let (mark, last) = if *code == 4 {
                             (Mark::Tap, tick)
@@ -140,6 +208,7 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
                 TrackEventKind::Midi { channel, message }
                     if let Some(tracks) = levels.as_deref_mut() =>
                 {
+                    let ch = channel.as_int();
                     let (key, on) = match message {
                         MidiMessage::NoteOn { key, vel } => (key.as_int(), vel.as_int() != 0),
                         MidiMessage::NoteOff { key, .. } => (key.as_int(), false),
@@ -147,16 +216,16 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
                     };
                     if key == 116 {
                         if on {
-                            active.insert((channel, key), tick);
-                        } else if let Some(start) = active.remove(&(channel, key)) {
+                            insert_small(&mut active, (ch, key), tick);
+                        } else if let Some(start) = remove_small(&mut active, &(ch, key)) {
                             star.push((start, tick));
                         }
                         continue;
                     }
                     if let Some((level, mark)) = note_marker(key) {
                         if on {
-                            active.insert((channel, key), tick);
-                        } else if let Some(start) = active.remove(&(channel, key)) {
+                            insert_small(&mut active, (ch, key), tick);
+                        } else if let Some(start) = remove_small(&mut active, &(ch, key)) {
                             phrases.push(Phrase {
                                 level,
                                 mark,
@@ -170,13 +239,19 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
                         continue;
                     };
                     if on {
-                        tracks[level].entry(tick).or_default().mask |= 1 << lane;
-                        active.insert((channel, key), tick);
-                    } else if let Some(start) = active.remove(&(channel, key)) {
+                        tracks[level]
+                            .entry(tick)
+                            .or_default()
+                            .mask
+                            .insert_lane(lane);
+                        insert_small(&mut active, (ch, key), tick);
+                    } else if let Some(start) = remove_small(&mut active, &(ch, key)) {
                         let duration = tick - start;
                         // MIDI encodes short gems with nonzero lengths too.
-                        if duration > u64::from(resolution) / 3 {
-                            tracks[level].get_mut(&start).unwrap().lengths[lane] = duration;
+                        if duration > u64::from(resolution) / 3
+                            && let Some(gem) = tracks[level].get_mut(&start)
+                        {
+                            gem.lengths[lane_slot(lane)] = duration;
                         }
                     }
                 }
@@ -186,12 +261,12 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
         // Markers may follow their gems at the same tick. Apply to completed
         // chords and tails, independently of the MIDI event ordering.
         let Some(tracks) = levels else { continue };
-        for phrase in phrases {
+        for phrase in phrases.drain(..) {
             phrase.apply(tracks);
         }
-        for (start, end) in star {
+        for &(start, end) in &star {
             for track in &mut *tracks {
-                crate::mark_star(track, start, end);
+                mark_star(track, start, end);
             }
         }
     }
@@ -204,12 +279,15 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
             offset: 0.,
             tempos,
         },
+        hash: content_hash(bytes),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chart::{StarPhrase, timeline};
+
     #[test]
     fn midi_116_is_an_exclusive_ended_phrase_not_a_gem() {
         let mut events = b"\x00\xff\x03\x0bPART GUITAR".to_vec();
@@ -226,9 +304,21 @@ mod tests {
                 .values()
                 .map(|g| g.star)
                 .collect::<Vec<_>>(),
-            [Some((0, false)), Some((0, true)), None]
+            [
+                Some(StarPhrase {
+                    id: 0,
+                    is_last: false
+                }),
+                Some(StarPhrase {
+                    id: 0,
+                    is_last: true
+                }),
+                None
+            ]
         );
+        assert_eq!(scan(&bytes).unwrap(), vec![(Instrument::Lead, vec![3])]);
     }
+
     #[test]
     fn midi_modifiers_reach_the_playable_timeline() {
         use crate::game::Kind::*;
@@ -250,14 +340,17 @@ mod tests {
         bytes.extend((events.len() as u32).to_be_bytes());
         bytes.extend(events);
         let c = parse(&bytes).unwrap();
-        let expert = crate::preview::timeline(&c.timing, &c.tracks[&Instrument::Lead][3]);
+        let (_, expert) = timeline(&c.timing, &c.tracks[&Instrument::Lead][3]);
         assert_eq!(
-            expert.iter().map(|n| (n.mask, n.kind)).collect::<Vec<_>>(),
+            expert
+                .iter()
+                .map(|n| (n.mask.raw(), n.kind))
+                .collect::<Vec<_>>(),
             [(1, Hopo), (2, Strum), (128, Tap), (128, Tap), (2, Tap)]
         );
-        assert!(expert[3].ends[7].is_some() && expert[3].ends[0].is_none());
-        let hard = crate::preview::timeline(&c.timing, &c.tracks[&Instrument::Lead][2]);
-        assert_eq!((hard[0].mask, hard[0].kind), (1, Tap));
+        assert!(expert[3].end_for_lane(OPEN_LANE).is_some() && expert[3].end_for_lane(0).is_none());
+        let (_, hard) = timeline(&c.timing, &c.tracks[&Instrument::Lead][2]);
+        assert_eq!((hard[0].mask.raw(), hard[0].kind), (1, Tap));
     }
 
     #[test]
@@ -273,14 +366,14 @@ mod tests {
             bytes.extend(track);
         }
         let c = parse(&bytes).unwrap();
-        let expert = crate::preview::timeline(&c.timing, &c.tracks[&Instrument::Lead][3]);
+        let (_, expert) = timeline(&c.timing, &c.tracks[&Instrument::Lead][3]);
         assert_eq!(expert.len(), 1);
         assert_eq!(
             (
                 expert[0].at,
-                expert[0].mask,
-                expert[0].ends[0],
-                expert[0].ends[2]
+                expert[0].mask.raw(),
+                expert[0].end_for_lane(0),
+                expert[0].end_for_lane(2)
             ),
             (0.25, 5, Some(1.5), None)
         );
@@ -292,5 +385,12 @@ mod tests {
         let c = parse(&bytes).unwrap();
         assert!(!c.tracks.contains_key(&Instrument::Lead));
         assert_eq!(c.tracks[&Instrument::Rhythm][3].len(), 1);
+        assert_eq!(
+            scan(&bytes).unwrap(),
+            vec![
+                (Instrument::Bass, vec![0]),
+                (Instrument::Rhythm, vec![2, 3]),
+            ]
+        );
     }
 }

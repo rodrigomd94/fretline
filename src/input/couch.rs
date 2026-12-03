@@ -1,9 +1,10 @@
 //! Keep a physical device in exactly one slot from claiming through playback.
 //! Slots 0 and 1 are borrowed from the host and returned even on cancellation.
-use super::{Guitar, Inputs, MenuRepeat};
-use crate::instrument::Selection;
+use super::{Guitar, Inputs, MenuRepeat, wait_slice};
+use crate::instrument::{FretMask, Selection};
 use crossterm::event::KeyCode;
 use std::{
+    fmt::Write as _,
     io::{self, Write},
     time::Duration,
 };
@@ -21,10 +22,12 @@ impl CouchInputs {
             devices: vec![
                 Inputs {
                     keyboard: host.keyboard.take(),
+                    term_size: host.term_size,
                     ..Default::default()
                 },
                 Inputs {
                     guitar: host.guitar.take(),
+                    term_size: host.term_size,
                     ..Default::default()
                 },
             ],
@@ -32,6 +35,7 @@ impl CouchInputs {
         pool.refresh();
         let result = run(&mut pool);
         host.quit |= pool.devices.iter().any(|d| d.quit);
+        host.term_size = pool.devices[0].term_size;
         host.keyboard = pool.devices[0].keyboard.take();
         host.guitar = pool.devices[1]
             .guitar
@@ -78,52 +82,75 @@ impl CouchInputs {
         let mut cursor: usize = 0;
         let mut redraw = true;
         let mut notice = "";
+        let mut buf = String::with_capacity(1024);
         loop {
             if let Some(d) = &mut display {
                 d.waiting();
             }
             let claiming = seats.len() < 2;
             if redraw {
-                print!(
-                    "\x1b[2J\x1b[HCOUCH CO-OP   ·   Optional display: fretline attach --player 2\n\n"
+                buf.clear();
+                let _ = writeln!(
+                    buf,
+                    "\x1b[HCOUCH CO-OP   ·   Optional display: fretline attach --player 2\x1b[K\n\x1b[K"
                 );
                 for (p, &id) in seats.iter().enumerate() {
-                    println!("P{}: {}", p + 1, self.name(id).unwrap_or("disconnected"));
+                    let _ = writeln!(
+                        buf,
+                        "P{}: {}\x1b[K",
+                        p + 1,
+                        self.name(id).unwrap_or("disconnected")
+                    );
                 }
                 if claiming {
-                    println!(
-                        "P{}: claim your device\nStrum your guitar or press Space for the keyboard.",
+                    let _ = writeln!(
+                        buf,
+                        "P{}: claim your device\x1b[K\nStrum your guitar or press Space for the keyboard.\x1b[K",
                         seats.len() + 1
                     );
                     for i in 0..self.devices.len() {
                         if let Some(name) = self.name(i) {
-                            println!(
-                                "  {name}{}",
+                            let _ = writeln!(
+                                buf,
+                                "  {}{}\x1b[K",
+                                name,
                                 if seats.contains(&i) { " (claimed)" } else { "" }
                             );
                         }
                     }
-                    println!("F5: refresh mapped guitars   Esc/red: back\n{notice}");
+                    let _ = writeln!(
+                        buf,
+                        "F5: refresh mapped guitars   Esc/red: back\x1b[K\n{notice}\x1b[K"
+                    );
                 } else {
-                    println!(
-                        "P{} · {} · Choose track",
+                    let _ = writeln!(
+                        buf,
+                        "P{} · {} · Choose track\x1b[K",
                         picks.len() + 1,
                         self.name(seats[picks.len()]).unwrap_or("disconnected")
                     );
-                    let height = usize::from(crossterm::terminal::size().unwrap_or((80, 24)).1)
+                    let (_, term_h) = self.devices[0].terminal_size();
+                    let height = usize::from(if term_h > 0 { term_h } else { 24 })
                         .saturating_sub(9)
                         .max(1);
                     let start = cursor
                         .saturating_sub(height / 2)
                         .min(tracks.len().saturating_sub(height));
                     for (i, t) in tracks.iter().enumerate().skip(start).take(height) {
-                        println!("{} {t}", if i == cursor { "▶" } else { " " });
+                        let _ = writeln!(buf, "{} {t}\x1b[K", if i == cursor { "▶" } else { " " });
                     }
-                    println!("↑↓/strum: move   Enter/green: select   Esc/red: back");
+                    let _ = writeln!(
+                        buf,
+                        "↑↓/strum: move   Enter/green: select   Esc/red: back\x1b[K"
+                    );
                 }
-                io::stdout().flush().map_err(|e| e.to_string())?;
+                buf.push_str("\x1b[J");
+                let mut out = io::stdout().lock();
+                out.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
                 redraw = false;
             }
+            let active_seat = (!claiming).then(|| seats[picks.len()]);
             let mut action = None;
             for (id, d) in self.devices.iter_mut().enumerate() {
                 if d.guitar.is_none() && d.keyboard.is_none() {
@@ -132,31 +159,42 @@ impl CouchInputs {
                 if claiming {
                     d.repeat = MenuRepeat::default();
                 }
-                let keys = d.events(true, |_, before, held, dir| {
+                let can_pick = claiming || active_seat == Some(id);
+                let batch = d.events(true, |_, before, held, dir| {
+                    let press = held.rising_edges(before);
                     if let Some(down) = dir {
-                        action = Some((
-                            id,
-                            if claiming {
-                                KeyCode::Char(' ')
-                            } else if down {
-                                KeyCode::Down
-                            } else {
-                                KeyCode::Up
-                            },
-                        ));
-                    } else if held & !before & 2 != 0 {
+                        if can_pick {
+                            action = Some((
+                                id,
+                                if claiming {
+                                    KeyCode::Char(' ')
+                                } else if down {
+                                    KeyCode::Down
+                                } else {
+                                    KeyCode::Up
+                                },
+                            ));
+                        }
+                    } else if press.contains(FretMask::RED) {
                         action = Some((id, KeyCode::Esc));
-                    } else if held & !before & 1 != 0 && !claiming {
+                    } else if press.contains(FretMask::GREEN) && !claiming && can_pick {
                         action = Some((id, KeyCode::Enter));
                     }
                 });
                 if d.quit {
                     return Ok(None);
                 }
-                match keys {
-                    Ok(keys) => {
-                        for k in keys {
-                            action = Some((id, k));
+                match batch {
+                    Ok(batch) => {
+                        if batch.resized {
+                            redraw = true;
+                        }
+                        for k in batch.keys {
+                            // Always allow keyboard Esc/Backspace/F5; restrict track selection
+                            // arrows/Enter to the active seat (or keyboard if it is the only admin).
+                            if can_pick || matches!(k, KeyCode::Esc | KeyCode::Backspace) {
+                                action = Some((id, k));
+                            }
                         }
                     }
                     Err(_) if d.guitar.is_some() => {
@@ -215,9 +253,14 @@ impl CouchInputs {
                     }
                     redraw = true;
                 }
-                _ => {}
+                _ => {
+                    if !redraw {
+                        // Wake periodically only if a P2 display socket might accept a new peer.
+                        let wait = display.is_some().then_some(Duration::from_millis(80));
+                        wait_slice(&self.devices, wait);
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_millis(16));
         }
     }
 
@@ -227,7 +270,11 @@ impl CouchInputs {
         play: impl FnOnce(&mut [Inputs; 2], [String; 2]) -> Result<T, String>,
     ) -> Result<T, String> {
         let names = setup.ids.map(|id| self.name(id).unwrap().to_owned());
+        let term_size = self.devices[0].term_size;
         let mut players = setup.ids.map(|id| std::mem::take(&mut self.devices[id]));
+        for p in &mut players {
+            p.term_size = term_size;
+        }
         if !setup.ids.contains(&0) {
             players[0].keyboard = self.devices[0].keyboard.take();
             players[0].admin_keys = true;
@@ -235,6 +282,7 @@ impl CouchInputs {
         let result = play(&mut players, names);
         if players[0].admin_keys {
             self.devices[0].keyboard = players[0].keyboard.take();
+            self.devices[0].term_size = players[0].term_size;
             players[0].admin_keys = false;
         }
         for (id, d) in setup.ids.into_iter().zip(players) {
