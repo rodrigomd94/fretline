@@ -454,11 +454,10 @@ pub fn board(
         player.and_then(|p| p.game.miss_age_ms(now))
     };
     let miss_alert = miss_age.is_some();
-    // Subtle 1-cell recoil flinch on miss (35 ms) while the left HUD stays anchored.
-    let shake_gap: usize = match miss_age {
-        Some(0..35) => 3,
-        _ => 4,
-    };
+    // Keep the highway horizontally anchored even on misses so incoming notes stay readable.
+    const RAIL_GAP: usize = 4;
+    const HIT_LEAD: usize = RAIL_GAP - 3;
+    const SPARK_LEAD: usize = RAIL_GAP - 2;
     let blue =
         color && player.is_some_and(|p| p.game.mode == Mode::Standard && p.game.power.active());
     let (road, rail, reset) = if color && matches!(miss_age, Some(0..75)) {
@@ -486,7 +485,7 @@ pub fn board(
     };
     writeln!(
         out,
-        "{:pad$}{:shake_gap$}{rail}{header_bar}{reset}\x1b[K",
+        "{:pad$}{:RAIL_GAP$}{rail}{header_bar}{reset}\x1b[K",
         "", ""
     )?;
     let held = player.map_or(FretMask::EMPTY, |p| p.held);
@@ -499,6 +498,8 @@ pub fn board(
     } else {
         ['G', 'R', 'Y', 'B', 'O']
     };
+    const PANEL_ROWS: usize = 13;
+    let panel_top = count.saturating_sub(PANEL_ROWS) / 2;
     for i in (0..count).rev() {
         let cell = buf.rows[i];
         let row_road = if i == 0 && !miss_trough.is_empty() {
@@ -516,13 +517,16 @@ pub fn board(
         } else {
             None
         };
-        if let Some(p) = player.filter(|_| side) {
+        let visual_row = count - 1 - i;
+        if let Some(p) = player.filter(|_| side)
+            && let Some(panel_row) = visual_row.checked_sub(panel_top)
+        {
             score_panel_row(
                 out,
                 &mut buf.panel_line,
                 p.game,
                 now,
-                count - 1 - i,
+                panel_row,
                 pad,
                 color,
                 stealth,
@@ -530,37 +534,35 @@ pub fn board(
         } else {
             write!(out, "{:pad$}", "")?;
         }
-        let hit_lead = shake_gap.saturating_sub(3);
-        let spark_lead = shake_gap.saturating_sub(2);
         if i == 0 {
             if stealth {
-                write!(out, "{:hit_lead$}{rail}>>> {reset}{row_road}", "")?;
+                write!(out, "{:HIT_LEAD$}{rail}>>> {reset}{row_road}", "")?;
             } else if miss_alert {
                 if color {
-                    write!(out, "{:hit_lead$}\x1b[1;91m==✗ \x1b[0m{row_road}", "")?;
+                    write!(out, "{:HIT_LEAD$}\x1b[1;91m==✗ \x1b[0m{row_road}", "")?;
                 } else {
-                    write!(out, "{:hit_lead$}==✗ {row_road}", "")?;
+                    write!(out, "{:HIT_LEAD$}==✗ {row_road}", "")?;
                 }
             } else {
-                write!(out, "{:hit_lead$}{rail}==▶ {reset}{row_road}", "")?;
+                write!(out, "{:HIT_LEAD$}{rail}==▶ {reset}{row_road}", "")?;
             }
         } else if let Some((left_spark, _)) = sparks {
             if color {
                 write!(
                     out,
-                    "{:spark_lead$}{}{left_spark}\x1b[0m{rail}│{reset}{row_road}",
+                    "{:SPARK_LEAD$}{}{left_spark}\x1b[0m{rail}│{reset}{row_road}",
                     "",
                     theme.particle_ink()
                 )?;
             } else {
                 write!(
                     out,
-                    "{:spark_lead$}{left_spark}{rail}│{reset}{row_road}",
+                    "{:SPARK_LEAD$}{left_spark}{rail}│{reset}{row_road}",
                     ""
                 )?;
             }
         } else {
-            write!(out, "{:shake_gap$}{rail}│{reset}{row_road}", "")?;
+            write!(out, "{:RAIL_GAP$}{rail}│{reset}{row_road}", "")?;
         }
         if cell.mask.is_open() {
             if color {
@@ -578,13 +580,17 @@ pub fn board(
             } else {
                 match (cell.kind, cell.star, cell.upper) {
                     (Kind::Strum, false, true) => "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
-                    (Kind::Strum, false, false) => "━━━━━━━━━━━━━━━━━━━━",
-                    (Kind::Hopo, false, _) => "━━━━━━━━━◀▶━━━━━━━━━",
-                    (Kind::Tap, false, _) => "━━━━━━━━━✦✦━━━━━━━━━",
+                    (Kind::Strum, false, false) => "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+                    (Kind::Hopo, false, true) => "⠉⠉⠉⠉⠉⠉⠉⠉⠘⠛⠃⠉⠉⠉⠉⠉⠉⠉⠉⠉",
+                    (Kind::Hopo, false, false) => "⣀⣀⣀⣀⣀⣀⣀⣀⢠⣤⡄⣀⣀⣀⣀⣀⣀⣀⣀⣀",
+                    (Kind::Tap, false, true) => "⠉⠉⠉⠉⠉⠉⠉⠉⠉✦✦⠉⠉⠉⠉⠉⠉⠉⠉⠉",
+                    (Kind::Tap, false, false) => "⣀⣀⣀⣀⣀⣀⣀⣀⣀✦✦⣀⣀⣀⣀⣀⣀⣀⣀⣀",
                     (Kind::Strum, true, true) => "▀▀▀▀▀▀▀▀▀★▀▀▀▀▀▀▀▀▀▀",
-                    (Kind::Strum, true, false) => "━━━━━━━━━★━━━━━━━━━━",
-                    (Kind::Hopo, true, _) => "────────⋆◇⋆─────────",
-                    (Kind::Tap, true, _) => "━━━━━━━━✦★✦━━━━━━━━━",
+                    (Kind::Strum, true, false) => "▄▄▄▄▄▄▄▄▄★▄▄▄▄▄▄▄▄▄▄",
+                    (Kind::Hopo, true, true) => "⠉⠉⠉⠉⠉⠉⠉⠉⠘◇⠃⠉⠉⠉⠉⠉⠉⠉⠉⠉",
+                    (Kind::Hopo, true, false) => "⣀⣀⣀⣀⣀⣀⣀⣀⢠◇⡄⣀⣀⣀⣀⣀⣀⣀⣀⣀",
+                    (Kind::Tap, true, true) => "⠉⠉⠉⠉⠉⠉⠉⠉✦★✦⠉⠉⠉⠉⠉⠉⠉⠉⠉",
+                    (Kind::Tap, true, false) => "⣀⣀⣀⣀⣀⣀⣀⣀✦★✦⣀⣀⣀⣀⣀⣀⣀⣀⣀",
                 }
             };
             out.write_all(bar.as_bytes())?;
@@ -680,29 +686,43 @@ pub fn board(
                     }
                 }
                 if has_head {
-                    let glyph = if stealth {
-                        match (cell.kind, cell.star, cell.upper) {
-                            (Kind::Strum, false, true) => "░░░ ",
-                            (Kind::Strum, false, false) => "▓▓▓ ",
-                            (Kind::Hopo, false, _) => " ok ",
-                            (Kind::Tap, false, _) => "0x1 ",
-                            (Kind::Strum, true, _) => "OPT",
-                            (Kind::Hopo, true, _) => "ok*",
-                            (Kind::Tap, true, _) => "0x*",
-                        }
+                    if !stealth && !cell.star && cell.kind == Kind::Hopo && color {
+                        // White-core glowing HOPO pill matching half-block vertical steps.
+                        let (l, c, r) = if cell.upper {
+                            ("⠘", "⠛", "⠃ ")
+                        } else {
+                            ("⢠", "⣤", "⡄ ")
+                        };
+                        write!(out, "{l}\x1b[1;97m{c}\x1b[1;{ink}m{r}")?;
                     } else {
-                        match (cell.kind, cell.star, cell.upper) {
-                            (Kind::Strum, false, true) => "▀▀▀ ",
-                            (Kind::Strum, false, false) => "▄▄▄ ",
-                            (Kind::Hopo, false, _) => "◀◆▶ ",
-                            (Kind::Tap, false, _) => "✦✦✦ ",
-                            (Kind::Strum, true, true) => "▀★▀",
-                            (Kind::Strum, true, false) => "▄★▄",
-                            (Kind::Hopo, true, _) => "⋆◇⋆",
-                            (Kind::Tap, true, _) => "✦★✦",
-                        }
-                    };
-                    out.write_all(glyph.as_bytes())?;
+                        let glyph = if stealth {
+                            match (cell.kind, cell.star, cell.upper) {
+                                (Kind::Strum, false, true) => "░░░ ",
+                                (Kind::Strum, false, false) => "▓▓▓ ",
+                                (Kind::Hopo, false, _) => " ok ",
+                                (Kind::Tap, false, _) => "0x1 ",
+                                (Kind::Strum, true, _) => "OPT",
+                                (Kind::Hopo, true, _) => "ok*",
+                                (Kind::Tap, true, _) => "0x*",
+                            }
+                        } else {
+                            match (cell.kind, cell.star, cell.upper) {
+                                (Kind::Strum, false, true) => "▀▀▀ ",
+                                (Kind::Strum, false, false) => "▄▄▄ ",
+                                (Kind::Hopo, false, true) => "⠘⠛⠃ ",
+                                (Kind::Hopo, false, false) => "⢠⣤⡄ ",
+                                (Kind::Tap, false, true) => "⠉✦⠉ ",
+                                (Kind::Tap, false, false) => "⣀✦⣀ ",
+                                (Kind::Strum, true, true) => "▀★▀",
+                                (Kind::Strum, true, false) => "▄★▄",
+                                (Kind::Hopo, true, true) => "⠘◇⠃",
+                                (Kind::Hopo, true, false) => "⢠◇⡄",
+                                (Kind::Tap, true, true) => "⠉★⠉",
+                                (Kind::Tap, true, false) => "⣀★⣀",
+                            }
+                        };
+                        out.write_all(glyph.as_bytes())?;
+                    }
                     if cell.star {
                         if color {
                             if star_bg {
@@ -841,7 +861,7 @@ fn player_footer(
             if stealth {
                 writeln!(out, "▓▓▓ sync   ok link   0x1 opt   ┃ hold\x1b[K")?;
             } else {
-                writeln!(out, "▄▄▄ strum   ◀◆▶ hammer/pull   ✦✦✦ tap   ┃ hold\x1b[K")?;
+                writeln!(out, "▄▄▄ strum   ⢠⣤⡄ hammer/pull   ⣀✦⣀ tap   ┃ hold\x1b[K")?;
             }
         }
         if color {
@@ -870,7 +890,7 @@ fn player_footer(
         } else {
             write!(
                 out,
-                "▄▄▄ strum   ◀◆▶ hammer/pull   ✦✦✦ tap   ┃ hold\x1b[K\nCtrl+C: quit\x1b[K"
+                "▄▄▄ strum   ⢠⣤⡄ hammer/pull   ⣀✦⣀ tap   ┃ hold\x1b[K\nCtrl+C: quit\x1b[K"
             )?;
         }
     }
@@ -1423,14 +1443,14 @@ mod tests {
         assert!(render(&g, 4.02, None, false).contains("⣤⣶⣶⣤"));
         assert!(render(&g, 4.07, None, false).contains("⠐⠒⠒⠂"));
 
-        // Miss -> brief 1-cell recoil flinch, muted crimson rail + dark-red hit trough, and NO upward Braille particles.
+        // Miss -> steady highway alignment (no horizontal shake), crimson rail + dark-red hit trough, and NO upward Braille particles.
         g.advance(&notes, 5.12);
-        let recoil = render(&g, 5.14, None, true);
+        let on_miss = render(&g, 5.14, None, true);
         assert!(
-            recoil.contains("==✗")
-                && recoil.contains("\x1b[48;5;52m")
-                && recoil.contains("\x1b[31m╭─G")
-                && !recoil.contains("⠔⠑⠢⠊")
+            on_miss.contains(" \x1b[1;91m==✗ ")
+                && on_miss.contains("\x1b[48;5;52m")
+                && on_miss.contains("    \x1b[31m╭─G")
+                && !on_miss.contains("⠔⠑⠢⠊")
         );
         let settled = render(&g, 5.17, None, true);
         assert!(settled.contains("\x1b[48;5;52m") && settled.contains(" \x1b[1;91m==✗ "));
@@ -1438,12 +1458,21 @@ mod tests {
 
     #[test]
     fn subrow_half_blocks_alternate_between_upper_and_lower_positions() {
-        let notes = [Note {
-            at: 1.075, // 1.5 rows ahead of 1.0 at 20 rows/s => row 1 upper half
-            mask: fm(1),
-            visible_until: 1.075,
-            ..Default::default()
-        }];
+        let notes = [
+            Note {
+                at: 1.075, // 1.5 rows ahead of 1.0 at 20 rows/s => row 1 upper half
+                mask: fm(1),
+                visible_until: 1.075,
+                ..Default::default()
+            },
+            Note {
+                at: 1.125, // 2.5 rows ahead of 1.0 => row 2 upper half (HOPO)
+                mask: fm(2),
+                kind: Kind::Hopo,
+                visible_until: 1.125,
+                ..Default::default()
+            },
+        ];
         let mut out = Vec::new();
         let mut scratch = BoardBuf::default();
         frame(
@@ -1458,13 +1487,14 @@ mod tests {
         .unwrap();
         let upper = String::from_utf8(out).unwrap();
         assert!(upper.contains("│▀▀▀ "));
+        assert!(upper.contains("│    ⠘⠛⠃ "));
 
         let mut out = Vec::new();
         frame(
             &mut out,
             &mut scratch,
             &notes,
-            1.025, // 1.0 rows ahead => row 1 lower half
+            1.025, // 1.0 and 2.0 rows ahead => lower half
             "Expert",
             None,
             default_view(false, 0, 0),
@@ -1472,6 +1502,7 @@ mod tests {
         .unwrap();
         let lower = String::from_utf8(out).unwrap();
         assert!(lower.contains("│▄▄▄ "));
+        assert!(lower.contains("│    ⢠⣤⡄ "));
     }
 
     #[test]
@@ -1641,9 +1672,9 @@ mod tests {
         );
         g.input(&notes, 1., fm(3), true);
         let hopo = render(&g, 2., 96, true);
-        assert!(hopo.contains("\x1b[1;94m⋆◇⋆\x1b[0m "));
+        assert!(hopo.contains("\x1b[1;94m⢠◇⡄\x1b[0m "));
         assert!(!hopo.contains(Theme::Default.star_head_ink()));
-        assert!(render(&g, 2., 96, false).contains("⋆◇⋆ "));
+        assert!(render(&g, 2., 96, false).contains("⢠◇⡄ "));
         g.input(&notes, 2., fm(4), true);
         assert!(render(&g, 2., 40, false).contains("STAR POWER [█│✦║·│·]  50% READY"));
         assert!(render(&g, 2.3, 96, false).contains("[████│██✦█║"));
@@ -1768,6 +1799,30 @@ mod tests {
         );
         assert_eq!(text.lines().filter(|l| l.contains("│█│")).count(), 5);
         assert!(!text.contains("ROCK ["));
+
+        // On tall terminals, the 13-row side HUD is vertically centered along the highway.
+        let mut tall_buf = Vec::new();
+        frame(
+            &mut tall_buf,
+            &mut scratch,
+            &[],
+            0.,
+            "Expert",
+            Some(PlayerHud {
+                game: &g,
+                held: FretMask::EMPTY,
+                hint: "",
+                whammy: None,
+            }),
+            default_view(false, 100, 40),
+        )
+        .unwrap();
+        let tall = String::from_utf8(tall_buf).unwrap();
+        let rock_line = tall.lines().position(|l| l.contains("ROCK ")).unwrap();
+        assert!(
+            (8..=16).contains(&rock_line),
+            "expected vertically centered ROCK panel on 40-row screen, got line {rock_line}"
+        );
     }
 
     #[test]
@@ -1965,7 +2020,7 @@ mod tests {
             String::from_utf8(out).unwrap()
         };
         let mut g = Game::default();
-        assert!(render(&g, 1.).contains("\x1b[1;95m━━━━━━━━━━━━━━━━━━━━\x1b[0m"));
+        assert!(render(&g, 1.).contains("\x1b[1;95m▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\x1b[0m"));
         g.input(&notes, 1., fm(0), true);
         assert!(render(&g, 1.05).contains("\x1b[91m[__]\x1b[0m"));
         assert!(render(&g, 1.10).contains("\x1b[91m[_] \x1b[0m"));
@@ -2078,7 +2133,7 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("    │") || l.contains("◀=="))
             .collect();
-        assert!(highway[DEFAULT_ROWS - 3].contains("│    ◀◆▶"));
+        assert!(highway[DEFAULT_ROWS - 3].contains("│    ⢠⣤⡄"));
         assert!(highway[DEFAULT_ROWS - 2].contains("│▄▄▄     "));
         assert!(highway[DEFAULT_ROWS - 1].contains("==▶ ▄▄▄ ▄▄▄"));
     }

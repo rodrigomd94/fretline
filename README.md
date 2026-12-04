@@ -11,12 +11,13 @@ on Easy, as long as the song includes both tracks.
 
 ## Highlights
 
-- **Smooth terminal highway:** Sub-row half-block scrolling (`▀`/`▄`) with YARG-inspired Braille hit flame plumes, white-hot `ON TIME` impacts, live sustain fire collars, 5-lane open-note shockwaves, and contrasting miss recoil.
-- **Responsive HUD:** Centered early/late millisecond timing gauge, 80-step eighth-block Rock meter, multiplier tier-up/milestone/break effects, and themed Pause & Song Results cards with star ratings, grades, and Full Combo badges.
-- **Per-instrument stem muting:** Native low-latency PipeWire/PulseAudio & ALSA stem mixer smoothly mutes your instrument track (`guitar`, `bass`, or `rhythm`) on misses and restores it on hits (independently per player in co-op), with subtle muted-string miss SFX on bad strums and single-stem songs.
+- **Smooth terminal highway:** Sub-row half-block scrolling (`▀`/`▄`) across strums, white-core HOPOs, taps, and open notes, with YARG-inspired Braille hit flame plumes, white-hot `ON TIME` impacts, live sustain fire collars, 5-lane open-note shockwaves, and steady crimson miss feedback.
+- **Responsive HUD:** Vertically centered 80-step eighth-block Rock meter, multiplier tier-up/milestone/break effects, centered early/late millisecond timing gauge, and themed Pause & Song Results cards with star ratings, grades, and Full Combo badges.
+- **Per-instrument stem muting & live whammy DSP:** Native low-latency PipeWire/PulseAudio & ALSA stem mixer smoothly mutes your instrument track (`guitar`, `bass`, or `rhythm`) on misses, adds subtle muted-string miss SFX, and bends stem pitch live when whammying held sustains.
+- **Practice mode & section picker:** Pitch-preserving slow-down (`50%`–`100%` via `--speed` or the pause menu), chart `[Events]` / MIDI section picker, and multi-pass riff looping.
 - **5 built-in themes:** `Default`, `CRT Green`, `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` — cycle anytime with **V** in the library or pause menu, or via `--theme`.
-- **Couch co-op & multi-monitor:** Split-screen two-player on one terminal, or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2`.
-- **Multi-library & server combining:** Manage multiple local song folders and combine them with a remote song server directly in Settings (`F2`), with `[LOC]` / `[SRV]` badges in the library.
+- **Couch co-op & interactive attach:** Split-screen two-player on one terminal, or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2` (add `--play` to send P2's keyboard or guitar input back to the host).
+- **Multi-library, favorites & server combining:** Manage multiple local song folders and combine them with a remote song server in Settings (`F2`), with `[LOC]` / `[SRV]` badges, favorites (`F6`), random song (`F5`), and sort cycling (`F7`).
 - **Terminal-native extras:** Half-block album art in the library, asciinema v2 `.cast` replay recording (`--record`), ASCII tablature export (`fretline tab`), machine-readable `--json` output, and low-CPU Raspberry Pi support.
 
 <table>
@@ -43,8 +44,8 @@ Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
 no Rust toolchain required:
 
 ```sh
-# Replace v0.5.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
-VERSION=v0.5.0
+# Replace v0.6.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+VERSION=v0.6.0
 TARGET=x86_64-unknown-linux-gnu
 
 curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/fretline-${VERSION}-${TARGET}.tar.gz"
@@ -115,18 +116,22 @@ fretline attach --player 2
 ```
 
 Move that window to the second monitor, then **focus the original terminal** for
-keyboard input. Close it to bring both highways back, or re-run it to reattach
-mid-song (no tmux required). You can also stream P2 over TCP/SSH with
-`FRETLINE_ATTACH_TCP` — see the [player reference](docs/reference.md).
+keyboard input (or pass `--play` to play P2 directly from the attached terminal).
+Close it to bring both highways back, or re-run it to reattach mid-song (no tmux
+required). You can also stream P2 over TCP/SSH with `FRETLINE_ATTACH_ADDR` — see
+the [player reference](docs/reference.md).
 
 ## Useful shortcuts
 
 | To… | Use… |
 | --- | --- |
-| Show only playable songs | **F3** or **yellow** in the library |
-| Open settings or test a controller | **F2** or **blue** in the library |
+| Cycle filter (`All` / `Playable` / `Favorites`) | **F3** or **yellow** in the library |
+| Jump to a random playable song | **F5** in the library |
+| Toggle favorite (`★`) | **F6** in the library |
+| Cycle sort (`Artist` / `Title` / `Favorites` / `Best Score`) | **F7** in the library |
+| Open settings, manage libraries, or test a controller | **F2** or **blue** in the library |
 | Cycle visual theme | **V** in the library or pause menu |
-| Pause / restart / practice last 10s | **P**, **Esc**, or mapped **Start** |
+| Pause / slow-down / practice a section or last 10s | **P**, **Esc**, or mapped **Start** |
 | Activate star power | **Enter** or mapped star power button when **READY** |
 | Go back one menu | **Esc** or **red** |
 

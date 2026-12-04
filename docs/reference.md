@@ -77,10 +77,10 @@ moving through menus. To redo the initial mapping, launch with
 
 | Mark | How to play it |
 | --- | --- |
-| `▄▄▄` | Hold the indicated fret and strum. For a chord, hold all indicated frets together. |
-| `━━━━━━━━━━━━` | Open note: release all frets and strum. |
-| `◀◆▶` | Hammer-on or pull-off: after hitting the previous note, change to this fret in time. Strumming also works. |
-| `✦✦✦` | Tap this fret in time; no streak needed. You can also strum it. |
+| `▄▄▄` / `▀▀▀` | Hold the indicated fret and strum. For a chord, hold all indicated frets together. |
+| `▄▄▄▄▄▄▄▄▄▄▄▄` | Open note: release all frets and strum. |
+| `⢠⣤⡄` / `⠘⠛⠃` | Hammer-on or pull-off (white core): after hitting the previous note, change to this fret in time. Strumming also works. |
+| `⣀✦⣀` / `⠉✦⠉` | Tap this fret in time; no streak needed. You can also strum it. |
 | `┃` | Sustain: keep the fret held to earn points along the tail. A broken `┆` means the hold was missed or released. |
 
 Lower frets can stay held under a higher single note; chords must match
