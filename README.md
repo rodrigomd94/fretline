@@ -1,6 +1,6 @@
 # Fretline
 
-Play five-fret rhythm guitar in a Linux terminal. Point Fretline at your
+Play five-fret rhythm guitar in a Linux or macOS terminal. Point Fretline at your
 unpacked Clone Hero or YARG songs and play with a keyboard or guitar controller.
 Play solo, or bring a friend: you can take lead on Expert while they play bass
 on Easy, as long as the song includes both tracks.
@@ -34,17 +34,26 @@ Fretline only needs `ffmpeg` (with `ffplay`) at runtime, plus `curl` if you
 stream from a remote song server:
 
 ```sh
+# Debian / Ubuntu / Raspberry Pi OS
 sudo apt install ffmpeg curl
+
+# macOS (Homebrew)
+brew install ffmpeg
 ```
 
 ### Option 1: Download a prebuilt release (recommended)
 
-Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
+Grab the latest **Linux** (`x86_64`, `aarch64` / Raspberry Pi) or **macOS**
+(`aarch64` Apple Silicon, `x86_64` Intel) binary from the
 [GitHub Releases](https://github.com/rodrigomd94/fretline/releases/latest) page —
 no Rust toolchain required:
 
 ```sh
-# Replace v0.7.1 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+# Targets:
+#   Linux x86-64:        x86_64-unknown-linux-gnu
+#   Linux ARM64 / Pi:    aarch64-unknown-linux-gnu
+#   macOS Apple Silicon: aarch64-apple-darwin
+#   macOS Intel:         x86_64-apple-darwin
 VERSION=v0.7.1
 TARGET=x86_64-unknown-linux-gnu
 
@@ -52,6 +61,9 @@ curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/f
 tar -xzf "fretline-${VERSION}-${TARGET}.tar.gz"
 install -Dm755 fretline "$HOME/.local/bin/fretline"
 ```
+
+> **macOS note:** macOS builds play via keyboard and `ffplay` (Linux-only features
+> are `/dev/input/js*` guitar controllers and the native PulseAudio/ALSA stem mixer).
 
 Prebuilt `fretline-server` binaries and `SHA256SUMS` are also attached to every
 release. If `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"`

@@ -1,10 +1,8 @@
 //! Zero-dependency native Linux stem mixer (PulseAudio/PipeWire + ALSA via `dlopen`)
 //! backed by synchronized `ffmpeg` PCM pipes for instant per-instrument stem muting.
 use std::{
-    ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void},
     io::{self, Read},
     process::{Child, ChildStdout, Stdio},
-    ptr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -315,339 +313,375 @@ fn mix_chunk(
 // Dynamic Linux audio sinks (PulseAudio/PipeWire first, ALSA fallback)
 // ---------------------------------------------------------------------------
 
-#[link(name = "dl")]
-unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-}
+#[cfg(target_os = "linux")]
+mod linux_sink {
+    use super::{CHANNELS, CHUNK_SAMPLES, SAMPLE_RATE};
+    use std::{
+        ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void},
+        io, ptr,
+    };
 
-const RTLD_NOW: c_int = 2;
-const RTLD_LOCAL: c_int = 0;
-
-unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
-    let ptr = unsafe { dlsym(handle, name.as_ptr()) };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute_copy(&ptr) })
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
     }
-}
 
-#[repr(C)]
-struct PaSampleSpec {
-    format: c_int,
-    rate: u32,
-    channels: u8,
-}
+    const RTLD_NOW: c_int = 2;
+    const RTLD_LOCAL: c_int = 0;
 
-#[repr(C)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
-}
-
-const PA_SAMPLE_S16LE: c_int = 3;
-const PA_STREAM_PLAYBACK: c_int = 1;
-
-type PaSimpleNewFn = unsafe extern "C" fn(
-    server: *const c_char,
-    name: *const c_char,
-    dir: c_int,
-    dev: *const c_char,
-    stream_name: *const c_char,
-    ss: *const PaSampleSpec,
-    map: *const c_void,
-    attr: *const PaBufferAttr,
-    error: *mut c_int,
-) -> *mut c_void;
-type PaSimpleWriteFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
-type PaSimpleLatencyFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64;
-type PaSimpleDrainFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
-type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
-
-struct PulseSink {
-    lib: *mut c_void,
-    handle: *mut c_void,
-    write_fn: PaSimpleWriteFn,
-    latency_fn: PaSimpleLatencyFn,
-    drain_fn: PaSimpleDrainFn,
-    free_fn: PaSimpleFreeFn,
-}
-
-// SAFETY: `PulseSink` is created on the thread or moved exclusively to the dedicated mixer thread.
-unsafe impl Send for PulseSink {}
-
-impl PulseSink {
-    fn open() -> Option<Self> {
-        let lib = unsafe { dlopen(c"libpulse-simple.so.0".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if lib.is_null() {
-            return None;
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&ptr) })
         }
-        let result = (|| unsafe {
-            let new_fn: PaSimpleNewFn = load_sym(lib, c"pa_simple_new")?;
-            let write_fn: PaSimpleWriteFn = load_sym(lib, c"pa_simple_write")?;
-            let latency_fn: PaSimpleLatencyFn = load_sym(lib, c"pa_simple_get_latency")?;
-            let drain_fn: PaSimpleDrainFn = load_sym(lib, c"pa_simple_drain")?;
-            let free_fn: PaSimpleFreeFn = load_sym(lib, c"pa_simple_free")?;
-            let spec = PaSampleSpec {
-                format: PA_SAMPLE_S16LE,
-                rate: SAMPLE_RATE,
-                channels: CHANNELS as u8,
-            };
-            // ~25 ms target latency (4800 bytes), 10 ms min request (1920 bytes)
-            let attr = PaBufferAttr {
-                maxlength: u32::MAX,
-                tlength: (SAMPLE_RATE * 4 * 25) / 1000,
-                prebuf: u32::MAX,
-                minreq: (CHUNK_SAMPLES * 2) as u32,
-                fragsize: u32::MAX,
-            };
-            let mut err: c_int = 0;
-            let handle = new_fn(
-                ptr::null(),
-                c"fretline".as_ptr(),
-                PA_STREAM_PLAYBACK,
-                ptr::null(),
-                c"Fretline Gameplay".as_ptr(),
-                &spec,
-                ptr::null(),
-                &attr,
-                &mut err,
-            );
-            if handle.is_null() {
+    }
+
+    #[repr(C)]
+    struct PaSampleSpec {
+        format: c_int,
+        rate: u32,
+        channels: u8,
+    }
+
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
+    }
+
+    const PA_SAMPLE_S16LE: c_int = 3;
+    const PA_STREAM_PLAYBACK: c_int = 1;
+
+    type PaSimpleNewFn = unsafe extern "C" fn(
+        server: *const c_char,
+        name: *const c_char,
+        dir: c_int,
+        dev: *const c_char,
+        stream_name: *const c_char,
+        ss: *const PaSampleSpec,
+        map: *const c_void,
+        attr: *const PaBufferAttr,
+        error: *mut c_int,
+    ) -> *mut c_void;
+    type PaSimpleWriteFn =
+        unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
+    type PaSimpleLatencyFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64;
+    type PaSimpleDrainFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+    type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
+
+    struct PulseSink {
+        lib: *mut c_void,
+        handle: *mut c_void,
+        write_fn: PaSimpleWriteFn,
+        latency_fn: PaSimpleLatencyFn,
+        drain_fn: PaSimpleDrainFn,
+        free_fn: PaSimpleFreeFn,
+    }
+
+    // SAFETY: `PulseSink` is created on the thread or moved exclusively to the dedicated mixer thread.
+    unsafe impl Send for PulseSink {}
+
+    impl PulseSink {
+        fn open() -> Option<Self> {
+            let lib = unsafe { dlopen(c"libpulse-simple.so.0".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if lib.is_null() {
                 return None;
             }
-            Some(Self {
-                lib,
-                handle,
-                write_fn,
-                latency_fn,
-                drain_fn,
-                free_fn,
-            })
-        })();
-        if result.is_none() {
-            unsafe {
-                dlclose(lib);
+            let result = (|| unsafe {
+                let new_fn: PaSimpleNewFn = load_sym(lib, c"pa_simple_new")?;
+                let write_fn: PaSimpleWriteFn = load_sym(lib, c"pa_simple_write")?;
+                let latency_fn: PaSimpleLatencyFn = load_sym(lib, c"pa_simple_get_latency")?;
+                let drain_fn: PaSimpleDrainFn = load_sym(lib, c"pa_simple_drain")?;
+                let free_fn: PaSimpleFreeFn = load_sym(lib, c"pa_simple_free")?;
+                let spec = PaSampleSpec {
+                    format: PA_SAMPLE_S16LE,
+                    rate: SAMPLE_RATE,
+                    channels: CHANNELS as u8,
+                };
+                // ~25 ms target latency (4800 bytes), 10 ms min request (1920 bytes)
+                let attr = PaBufferAttr {
+                    maxlength: u32::MAX,
+                    tlength: (SAMPLE_RATE * 4 * 25) / 1000,
+                    prebuf: u32::MAX,
+                    minreq: (CHUNK_SAMPLES * 2) as u32,
+                    fragsize: u32::MAX,
+                };
+                let mut err: c_int = 0;
+                let handle = new_fn(
+                    ptr::null(),
+                    c"fretline".as_ptr(),
+                    PA_STREAM_PLAYBACK,
+                    ptr::null(),
+                    c"Fretline Gameplay".as_ptr(),
+                    &spec,
+                    ptr::null(),
+                    &attr,
+                    &mut err,
+                );
+                if handle.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    lib,
+                    handle,
+                    write_fn,
+                    latency_fn,
+                    drain_fn,
+                    free_fn,
+                })
+            })();
+            if result.is_none() {
+                unsafe {
+                    dlclose(lib);
+                }
+            }
+            result
+        }
+
+        fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
+            let mut err: c_int = 0;
+            let rc = unsafe {
+                (self.write_fn)(
+                    self.handle,
+                    pcm.as_ptr().cast(),
+                    std::mem::size_of_val(pcm),
+                    &mut err,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::other(format!("pa_simple_write failed ({err})")))
+            } else {
+                Ok(())
             }
         }
-        result
+
+        fn latency_secs(&self) -> f64 {
+            let mut err: c_int = 0;
+            let usec = unsafe { (self.latency_fn)(self.handle, &mut err) };
+            if err != 0 || usec == u64::MAX {
+                0.025
+            } else {
+                usec as f64 / 1_000_000.0
+            }
+        }
+
+        fn drain(&mut self) {
+            let mut err: c_int = 0;
+            unsafe {
+                let _ = (self.drain_fn)(self.handle, &mut err);
+            }
+        }
     }
 
-    fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
-        let mut err: c_int = 0;
-        let rc = unsafe {
-            (self.write_fn)(
-                self.handle,
-                pcm.as_ptr().cast(),
-                std::mem::size_of_val(pcm),
-                &mut err,
-            )
-        };
-        if rc < 0 {
-            Err(io::Error::other(format!("pa_simple_write failed ({err})")))
-        } else {
+    impl Drop for PulseSink {
+        fn drop(&mut self) {
+            unsafe {
+                (self.free_fn)(self.handle);
+                dlclose(self.lib);
+            }
+        }
+    }
+
+    const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+    const SND_PCM_FORMAT_S16_LE: c_int = 2;
+    const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+
+    type SndPcmOpenFn =
+        unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
+    type SndPcmSetParamsFn =
+        unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
+    type SndPcmWriteiFn = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> c_long;
+    type SndPcmRecoverFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
+    type SndPcmDelayFn = unsafe extern "C" fn(*mut c_void, *mut c_long) -> c_int;
+    type SndPcmDrainFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type SndPcmCloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct AlsaSink {
+        lib: *mut c_void,
+        pcm: *mut c_void,
+        writei_fn: SndPcmWriteiFn,
+        recover_fn: SndPcmRecoverFn,
+        delay_fn: SndPcmDelayFn,
+        drain_fn: SndPcmDrainFn,
+        close_fn: SndPcmCloseFn,
+    }
+
+    unsafe impl Send for AlsaSink {}
+
+    impl AlsaSink {
+        fn open() -> Option<Self> {
+            let lib = unsafe { dlopen(c"libasound.so.2".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if lib.is_null() {
+                return None;
+            }
+            let result = (|| unsafe {
+                let open_fn: SndPcmOpenFn = load_sym(lib, c"snd_pcm_open")?;
+                let set_params_fn: SndPcmSetParamsFn = load_sym(lib, c"snd_pcm_set_params")?;
+                let writei_fn: SndPcmWriteiFn = load_sym(lib, c"snd_pcm_writei")?;
+                let recover_fn: SndPcmRecoverFn = load_sym(lib, c"snd_pcm_recover")?;
+                let delay_fn: SndPcmDelayFn = load_sym(lib, c"snd_pcm_delay")?;
+                let drain_fn: SndPcmDrainFn = load_sym(lib, c"snd_pcm_drain")?;
+                let close_fn: SndPcmCloseFn = load_sym(lib, c"snd_pcm_close")?;
+                let mut pcm: *mut c_void = ptr::null_mut();
+                if open_fn(&mut pcm, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0
+                    || pcm.is_null()
+                {
+                    return None;
+                }
+                if set_params_fn(
+                    pcm,
+                    SND_PCM_FORMAT_S16_LE,
+                    SND_PCM_ACCESS_RW_INTERLEAVED,
+                    CHANNELS as c_uint,
+                    SAMPLE_RATE,
+                    1,      // allow soft resample
+                    30_000, // 30 ms target buffer
+                ) < 0
+                {
+                    close_fn(pcm);
+                    return None;
+                }
+                Some(Self {
+                    lib,
+                    pcm,
+                    writei_fn,
+                    recover_fn,
+                    delay_fn,
+                    drain_fn,
+                    close_fn,
+                })
+            })();
+            if result.is_none() {
+                unsafe {
+                    dlclose(lib);
+                }
+            }
+            result
+        }
+
+        fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
+            let mut offset = 0usize;
+            let total_frames = pcm.len() / CHANNELS;
+            while offset < total_frames {
+                let ptr = unsafe { pcm.as_ptr().add(offset * CHANNELS) };
+                let remaining = (total_frames - offset) as c_ulong;
+                let rc = unsafe { (self.writei_fn)(self.pcm, ptr.cast(), remaining) };
+                if rc < 0 {
+                    let rec = unsafe { (self.recover_fn)(self.pcm, rc as c_int, 1) };
+                    if rec < 0 {
+                        return Err(io::Error::other(format!("snd_pcm_writei failed ({rec})")));
+                    }
+                } else {
+                    offset += rc as usize;
+                }
+            }
             Ok(())
         }
-    }
 
-    fn latency_secs(&self) -> f64 {
-        let mut err: c_int = 0;
-        let usec = unsafe { (self.latency_fn)(self.handle, &mut err) };
-        if err != 0 || usec == u64::MAX {
-            0.025
-        } else {
-            usec as f64 / 1_000_000.0
-        }
-    }
-
-    fn drain(&mut self) {
-        let mut err: c_int = 0;
-        unsafe {
-            let _ = (self.drain_fn)(self.handle, &mut err);
-        }
-    }
-}
-
-impl Drop for PulseSink {
-    fn drop(&mut self) {
-        unsafe {
-            (self.free_fn)(self.handle);
-            dlclose(self.lib);
-        }
-    }
-}
-
-const SND_PCM_STREAM_PLAYBACK: c_int = 0;
-const SND_PCM_FORMAT_S16_LE: c_int = 2;
-const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
-
-type SndPcmOpenFn = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
-type SndPcmSetParamsFn =
-    unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
-type SndPcmWriteiFn = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> c_long;
-type SndPcmRecoverFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
-type SndPcmDelayFn = unsafe extern "C" fn(*mut c_void, *mut c_long) -> c_int;
-type SndPcmDrainFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type SndPcmCloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-struct AlsaSink {
-    lib: *mut c_void,
-    pcm: *mut c_void,
-    writei_fn: SndPcmWriteiFn,
-    recover_fn: SndPcmRecoverFn,
-    delay_fn: SndPcmDelayFn,
-    drain_fn: SndPcmDrainFn,
-    close_fn: SndPcmCloseFn,
-}
-
-unsafe impl Send for AlsaSink {}
-
-impl AlsaSink {
-    fn open() -> Option<Self> {
-        let lib = unsafe { dlopen(c"libasound.so.2".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if lib.is_null() {
-            return None;
-        }
-        let result = (|| unsafe {
-            let open_fn: SndPcmOpenFn = load_sym(lib, c"snd_pcm_open")?;
-            let set_params_fn: SndPcmSetParamsFn = load_sym(lib, c"snd_pcm_set_params")?;
-            let writei_fn: SndPcmWriteiFn = load_sym(lib, c"snd_pcm_writei")?;
-            let recover_fn: SndPcmRecoverFn = load_sym(lib, c"snd_pcm_recover")?;
-            let delay_fn: SndPcmDelayFn = load_sym(lib, c"snd_pcm_delay")?;
-            let drain_fn: SndPcmDrainFn = load_sym(lib, c"snd_pcm_drain")?;
-            let close_fn: SndPcmCloseFn = load_sym(lib, c"snd_pcm_close")?;
-            let mut pcm: *mut c_void = ptr::null_mut();
-            if open_fn(&mut pcm, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0
-                || pcm.is_null()
-            {
-                return None;
-            }
-            if set_params_fn(
-                pcm,
-                SND_PCM_FORMAT_S16_LE,
-                SND_PCM_ACCESS_RW_INTERLEAVED,
-                CHANNELS as c_uint,
-                SAMPLE_RATE,
-                1,      // allow soft resample
-                30_000, // 30 ms target buffer
-            ) < 0
-            {
-                close_fn(pcm);
-                return None;
-            }
-            Some(Self {
-                lib,
-                pcm,
-                writei_fn,
-                recover_fn,
-                delay_fn,
-                drain_fn,
-                close_fn,
-            })
-        })();
-        if result.is_none() {
-            unsafe {
-                dlclose(lib);
-            }
-        }
-        result
-    }
-
-    fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
-        let mut offset = 0usize;
-        let total_frames = pcm.len() / CHANNELS;
-        while offset < total_frames {
-            let ptr = unsafe { pcm.as_ptr().add(offset * CHANNELS) };
-            let remaining = (total_frames - offset) as c_ulong;
-            let rc = unsafe { (self.writei_fn)(self.pcm, ptr.cast(), remaining) };
-            if rc < 0 {
-                let rec = unsafe { (self.recover_fn)(self.pcm, rc as c_int, 1) };
-                if rec < 0 {
-                    return Err(io::Error::other(format!("snd_pcm_writei failed ({rec})")));
-                }
+        fn latency_secs(&self) -> f64 {
+            let mut delay: c_long = 0;
+            let rc = unsafe { (self.delay_fn)(self.pcm, &mut delay) };
+            if rc < 0 || delay < 0 {
+                0.03
             } else {
-                offset += rc as usize;
+                delay as f64 / f64::from(SAMPLE_RATE)
             }
         }
+
+        fn drain(&mut self) {
+            unsafe {
+                let _ = (self.drain_fn)(self.pcm);
+            }
+        }
+    }
+
+    impl Drop for AlsaSink {
+        fn drop(&mut self) {
+            unsafe {
+                (self.close_fn)(self.pcm);
+                dlclose(self.lib);
+            }
+        }
+    }
+
+    enum SinkKind {
+        Pulse(PulseSink),
+        Alsa(AlsaSink),
+    }
+
+    pub struct AudioSink(SinkKind);
+
+    impl AudioSink {
+        pub fn open() -> Option<Self> {
+            if std::env::var("FRETLINE_AUDIO")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("ffplay"))
+            {
+                return None;
+            }
+            if std::env::var("SDL_AUDIODRIVER")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("dummy"))
+            {
+                return None;
+            }
+            if let Some(p) = PulseSink::open() {
+                return Some(Self(SinkKind::Pulse(p)));
+            }
+            AlsaSink::open().map(|a| Self(SinkKind::Alsa(a)))
+        }
+
+        pub fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
+            match &mut self.0 {
+                SinkKind::Pulse(p) => p.write(pcm),
+                SinkKind::Alsa(a) => a.write(pcm),
+            }
+        }
+
+        pub fn latency_secs(&self) -> f64 {
+            match &self.0 {
+                SinkKind::Pulse(p) => p.latency_secs(),
+                SinkKind::Alsa(a) => a.latency_secs(),
+            }
+        }
+
+        pub fn drain(&mut self) {
+            match &mut self.0 {
+                SinkKind::Pulse(p) => p.drain(),
+                SinkKind::Alsa(a) => a.drain(),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+use linux_sink::AudioSink;
+
+#[cfg(not(target_os = "linux"))]
+struct AudioSink;
+
+#[cfg(not(target_os = "linux"))]
+impl AudioSink {
+    fn open() -> Option<Self> {
+        None
+    }
+
+    fn write(&mut self, _pcm: &[i16]) -> io::Result<()> {
         Ok(())
     }
 
     fn latency_secs(&self) -> f64 {
-        let mut delay: c_long = 0;
-        let rc = unsafe { (self.delay_fn)(self.pcm, &mut delay) };
-        if rc < 0 || delay < 0 {
-            0.03
-        } else {
-            delay as f64 / f64::from(SAMPLE_RATE)
-        }
+        0.03
     }
 
-    fn drain(&mut self) {
-        unsafe {
-            let _ = (self.drain_fn)(self.pcm);
-        }
-    }
-}
-
-impl Drop for AlsaSink {
-    fn drop(&mut self) {
-        unsafe {
-            (self.close_fn)(self.pcm);
-            dlclose(self.lib);
-        }
-    }
-}
-
-enum AudioSink {
-    Pulse(PulseSink),
-    Alsa(AlsaSink),
-}
-
-impl AudioSink {
-    fn open() -> Option<Self> {
-        if std::env::var("FRETLINE_AUDIO")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("ffplay"))
-        {
-            return None;
-        }
-        if std::env::var("SDL_AUDIODRIVER")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("dummy"))
-        {
-            return None;
-        }
-        if let Some(p) = PulseSink::open() {
-            return Some(Self::Pulse(p));
-        }
-        AlsaSink::open().map(Self::Alsa)
-    }
-
-    fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
-        match self {
-            Self::Pulse(p) => p.write(pcm),
-            Self::Alsa(a) => a.write(pcm),
-        }
-    }
-
-    fn latency_secs(&self) -> f64 {
-        match self {
-            Self::Pulse(p) => p.latency_secs(),
-            Self::Alsa(a) => a.latency_secs(),
-        }
-    }
-
-    fn drain(&mut self) {
-        match self {
-            Self::Pulse(p) => p.drain(),
-            Self::Alsa(a) => a.drain(),
-        }
-    }
+    fn drain(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------

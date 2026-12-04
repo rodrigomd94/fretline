@@ -14,8 +14,16 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust (fmt, test, clippy, release build)
-    runs-on: ubuntu-24.04
+    name: Rust (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+          - name: macOS Apple Silicon
+            runner: macos-14
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 

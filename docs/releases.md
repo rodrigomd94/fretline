@@ -3,9 +3,9 @@
 ## Automated GitHub Actions release (recommended)
 
 Pushing a version tag `v<version>` triggers `.github/workflows/release.yml`,
-which runs all checks and builds native Linux archives for both **x86-64** and
-**ARM64** (64-bit Raspberry Pi), plus `fretline-server` binaries and a combined
-`SHA256SUMS` file:
+which runs all checks and builds archives for **Linux (`x86_64`, `aarch64`/Raspberry Pi)**
+and **macOS (`aarch64` Apple Silicon, `x86_64` Intel)**, plus `fretline-server`
+binaries for each platform and a combined `SHA256SUMS` file:
 
 1. Set the package version in `Cargo.toml` and update `Cargo.lock`
    (`cargo check --offline`). Commit and push to `main`.

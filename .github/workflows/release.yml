@@ -19,10 +19,24 @@ jobs:
           # (Raspberry Pi OS Bookworm) and newer Linux distributions.
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            goos: linux
             goarch: amd64
+            native_test: true
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            goos: linux
             goarch: arm64
+            native_test: true
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            goos: darwin
+            goarch: arm64
+            native_test: true
+          - runner: macos-14
+            target: x86_64-apple-darwin
+            goos: darwin
+            goarch: amd64
+            native_test: false
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -38,7 +53,8 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.mod
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Verify tag matches Cargo.toml version
@@ -53,14 +69,20 @@ jobs:
       - name: Run Rust checks
         run: |
           cargo fmt --check
-          cargo test --locked --target "${{ matrix.target }}"
-          cargo clippy --locked --all-targets -- -D warnings
+          if [ "${{ matrix.native_test }}" = "true" ]; then
+            cargo test --locked --target "${{ matrix.target }}"
+          else
+            cargo check --tests --locked --target "${{ matrix.target }}"
+          fi
+          cargo clippy --locked --target "${{ matrix.target }}" --all-targets -- -D warnings
 
       - name: Build and package fretline
         run: |
           cargo build --release --locked --target "${{ matrix.target }}"
           bin="target/${{ matrix.target }}/release/fretline"
-          test "$("$bin" --version)" = "fretline ${VERSION}"
+          if [ "${{ matrix.native_test }}" = "true" ]; then
+            test "$("$bin" --version)" = "fretline ${VERSION}"
+          fi
           mkdir -p dist
           tar -czf "dist/fretline-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
             -C "$(dirname "$bin")" fretline
@@ -68,11 +90,13 @@ jobs:
       - name: Test and package fretline-server
         working-directory: server
         run: |
-          go test ./...
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            go test ./...
+          fi
           go vet ./...
-          CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" \
+          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
             go build -ldflags="-s -w" -o ../dist/fretline-server .
-          tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz" \
+          tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" \
             -C ../dist fretline-server
           rm -f ../dist/fretline-server
 

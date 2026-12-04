@@ -132,8 +132,16 @@ impl AsFd for Stream {
     }
 }
 
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid` is thread-safe and always succeeds.
+    unsafe { geteuid() }
+}
+
 fn directory() -> io::Result<PathBuf> {
-    let uid = fs::metadata("/proc/self")?.uid();
+    let uid = current_uid();
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
