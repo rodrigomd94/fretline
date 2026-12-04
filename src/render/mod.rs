@@ -1214,6 +1214,7 @@ fn score_panel_row(
     // Every bordered box row is strictly 19 display columns wide.
     match row {
         0 if g.practice || !g.fail_enabled => text.push_str("  No fail"),
+        1 if g.practice && !stealth => text.push_str("╭─ ↺ PRACTICE ────╮"),
         1 if g.mode == Mode::Accuracy => text.push_str("╭─ ACCURACY ──────╮"),
         1 => {
             if let Some((MultEventKind::Milestone(n), _)) = mult_ev
@@ -1407,7 +1408,7 @@ fn score_panel_row(
 
     let box_ink = if !color {
         ""
-    } else if row == 1 && is_milestone {
+    } else if row == 1 && (is_milestone || (g.practice && !stealth)) {
         "\x1b[1;93m"
     } else if row == 1 && g.power.active() && !stealth {
         "\x1b[1;96m"

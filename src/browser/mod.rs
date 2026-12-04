@@ -1407,6 +1407,10 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             {
                 let rem = Duration::from_millis(450).saturating_sub(preview_since.elapsed());
                 wait = Some(wait.map_or(rem, |w| w.min(rem)));
+            } else if preview_playing {
+                let eq_tick = Duration::from_millis(120);
+                wait = Some(wait.map_or(eq_tick, |w| w.min(eq_tick)));
+                redraw = true;
             }
             guitar.wait(wait);
         }

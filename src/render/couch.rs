@@ -85,6 +85,76 @@ fn battle_bar(p1: u64, p2: u64) -> String {
     bar
 }
 
+fn write_colored_battle_header(
+    out: &mut impl Write,
+    p1: u64,
+    p2: u64,
+    now: f64,
+    w: usize,
+) -> io::Result<()> {
+    let diff = p1 as i64 - p2 as i64;
+    let scale = (p1.max(p2) / 4).max(1000) as f64;
+    let norm = (diff as f64 / scale).clamp(-1.0, 1.0);
+
+    // Center the tie marker `│` directly above the vertical divider (column `mid = w / 2`).
+    let mid = w / 2;
+    let half = (w / 5).clamp(5, 20).min(mid.saturating_sub(14).max(5));
+    let slots = half * 2 + 1;
+    let bar_start = mid.saturating_sub(half).max(1);
+    let split = ((slots as f64) * (0.5 + norm * 0.42))
+        .round()
+        .clamp(1.0, (slots - 1) as f64) as usize;
+
+    // Clear row 1 first, then place left title, centered bar, and right status cleanly.
+    out.write_all(b"\x1b[1;1H\x1b[2K")?;
+
+    // Far left: Battle badge (only if it won't collide with P1 label before bar).
+    let p1_label = if diff > 0 {
+        format!("P1 +{}", crate::results::format_commas(diff as u64))
+    } else {
+        "P1".to_string()
+    };
+    let p2_label = if diff < 0 {
+        format!("P2 +{}", crate::results::format_commas((-diff) as u64))
+    } else if diff == 0 {
+        "P2 · TIE".to_string()
+    } else {
+        "P2".to_string()
+    };
+
+    let p1_col = bar_start.saturating_sub(p1_label.chars().count() + 1).max(1);
+    if p1_col > 11 {
+        out.write_all(b"\x1b[1;2H\x1b[1;93m\xe2\x9a\x94 BATTLE\x1b[0m")?;
+    }
+    write!(out, "\x1b[1;{p1_col}H\x1b[1;96m{p1_label}\x1b[0m")?;
+
+    // Centered tug-of-war bar: cyan left, white tie tick at exact `mid`, magenta right.
+    write!(out, "\x1b[1;{bar_start}H")?;
+    for i in 0..slots {
+        if i == half {
+            out.write_all(b"\x1b[1;97m\xe2\x94\x82\x1b[0m")?; // │
+        } else if i < split {
+            out.write_all(b"\x1b[1;96m\xe2\x96\x88\x1b[0m")?; // █ cyan
+        } else {
+            out.write_all(b"\x1b[1;95m\xe2\x96\x88\x1b[0m")?; // █ magenta
+        }
+    }
+
+    let p2_col = bar_start + slots + 1;
+    let p2_ink = if diff == 0 { "\x1b[1;93m" } else { "\x1b[1;95m" };
+    if p2_col + p2_label.chars().count() <= w {
+        write!(out, "\x1b[1;{p2_col}H{p2_ink}{p2_label}\x1b[0m")?;
+    }
+
+    let right_text = format!("{now:.2}s  P/Esc: pause");
+    let right_len = right_text.chars().count();
+    let right_col = w.saturating_sub(right_len);
+    if right_col > p2_col + p2_label.chars().count() + 1 {
+        write!(out, "\x1b[1;{right_col}H\x1b[90m{right_text}\x1b[0m")?;
+    }
+    Ok(())
+}
+
 pub fn play_couch(
     dir: &Path,
     stream: Option<&str>,
@@ -276,9 +346,8 @@ fn run(
         match stop {
             Stop::Quit | Stop::Failed => return Ok(None),
             Stop::Paused(at) => {
-                println!(
-                    "\x1b[2J\x1b[HCOUCH CO-OP / PAUSED   {at:.2}s\nEnter/green: resume   Esc/red: library\nBoth highways need at least 72 columns × 12 rows."
-                );
+                let (tw, th) = devices[0].terminal_size();
+                draw_couch_pause_card(kind, at, (tw, th), color);
                 if !confirm(
                     devices,
                     true,
@@ -354,27 +423,114 @@ fn run(
             (format!("COUCH BATTLE / RESULTS   {verdict}"), short)
         }
     };
-    println!("\x1b[2J\x1b[H{banner}\n");
-    for (i, p) in players.iter().enumerate() {
-        let g = &p.game;
-        println!(
-            "P{} {} · {}\n  {} pts · {} / {} hits · Best combo {}\n",
-            i + 1,
-            p.device,
-            p.choice,
-            crate::results::format_commas(g.score),
-            g.hits,
-            g.hits + g.misses,
-            g.best_combo
-        );
-    }
-    println!("Enter/green or Esc/red: library   ·   No solo records saved");
+    let (tw, th) = devices[0].terminal_size();
+    draw_couch_results_card(&banner, &players, kind, (tw, th), color);
     let result = format!(
         "\x1b[2J\x1b[H{banner}\nP2: {} pts",
         crate::results::format_commas(p2s)
     );
     confirm(devices, false, display, result.as_bytes())?;
     Ok(Some(summary))
+}
+
+fn pad_center(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        return text.chars().take(width).collect();
+    }
+    let left = (width - len) / 2;
+    let right = width - len - left;
+    format!("{}{text}{}", " ".repeat(left), " ".repeat(right))
+}
+
+fn pad_left(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        return text.chars().take(width).collect();
+    }
+    format!("{text}{}", " ".repeat(width - len))
+}
+
+fn draw_couch_pause_card(kind: CouchKind, at: f64, (tw, th): (u16, u16), color: bool) {
+    let inner = 54usize;
+    let w = usize::from(tw.max(60));
+    let h = usize::from(th.max(12));
+    let left_pad = w.saturating_sub(inner + 2) / 2;
+    let top_pad = h.saturating_sub(8) / 2;
+    let (bdr, hi, dim, rst) = if color {
+        ("\x1b[96m", "\x1b[1;97m", "\x1b[90m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    let heading = match kind {
+        CouchKind::Coop => format!("COUCH CO-OP · PAUSED ({at:.2}s)"),
+        CouchKind::Battle => format!("⚔ 1v1 BATTLE · PAUSED ({at:.2}s)"),
+    };
+    let mut out = String::from("\x1b[2J\x1b[H");
+    for _ in 0..top_pad {
+        out.push('\n');
+    }
+    let m = " ".repeat(left_pad);
+    let _ = writeln!(out, "{m}{bdr}╭{}╮{rst}", "─".repeat(inner));
+    let _ = writeln!(out, "{m}{bdr}│{rst}{hi}{}{rst}{bdr}│{rst}", pad_center(&heading, inner));
+    let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
+    let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_center("Enter / Green : Resume", inner));
+    let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_center("Esc   / Red   : Return to Library", inner));
+    let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", pad_center("Both highways need >= 72×12 terminal", inner));
+    let _ = writeln!(out, "{m}{bdr}╰{}╯{rst}", "─".repeat(inner));
+    print!("{out}");
+}
+
+fn draw_couch_results_card(
+    banner: &str,
+    players: &[Player; 2],
+    kind: CouchKind,
+    (tw, th): (u16, u16),
+    color: bool,
+) {
+    let inner = 62usize;
+    let w = usize::from(tw.max(66));
+    let h = usize::from(th.max(16));
+    let left_pad = w.saturating_sub(inner + 2) / 2;
+    let top_pad = h.saturating_sub(14) / 2;
+    let (bdr, gold, p1c, p2c, dim, rst) = if color {
+        ("\x1b[96m", "\x1b[1;93m", "\x1b[1;96m", "\x1b[1;95m", "\x1b[90m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "", "")
+    };
+    let mut out = String::from("\x1b[2J\x1b[H");
+    for _ in 0..top_pad {
+        out.push('\n');
+    }
+    let m = " ".repeat(left_pad);
+    let _ = writeln!(out, "{m}{bdr}╭{}╮{rst}", "─".repeat(inner));
+    let _ = writeln!(out, "{m}{bdr}│{rst}{gold}{}{rst}{bdr}│{rst}", pad_center(banner, inner));
+    let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
+    for (i, p) in players.iter().enumerate() {
+        let g = &p.game;
+        let pc = if i == 0 { p1c } else { p2c };
+        let header = format!("  P{} · {} · {}", i + 1, p.device, p.choice);
+        let stats = format!(
+            "    {} pts   ·   {}/{} hits   ·   Best combo {}",
+            crate::results::format_commas(g.score),
+            g.hits,
+            g.hits + g.misses,
+            g.best_combo
+        );
+        let _ = writeln!(out, "{m}{bdr}│{rst}{pc}{}{rst}{bdr}│{rst}", pad_left(&header, inner));
+        let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_left(&stats, inner));
+        if i == 0 {
+            let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", " ".repeat(inner));
+        }
+    }
+    let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
+    let footer = match kind {
+        CouchKind::Coop => "Enter/Green or Esc/Red: Library · Band mode (no solo PB)",
+        CouchKind::Battle => "Enter/Green or Esc/Red: Library · Battle mode (no solo PB)",
+    };
+    let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", pad_center(footer, inner));
+    let _ = writeln!(out, "{m}{bdr}╰{}╯{rst}", "─".repeat(inner));
+    print!("{out}");
 }
 
 fn confirm(
@@ -451,36 +607,56 @@ impl CouchFrame<'_> {
             kind,
             remote_play,
         } = *self;
-        buf.panel_line.clear();
-        match kind {
-            CouchKind::Coop => {
-                let _ = write!(
-                    buf.panel_line,
-                    "COUCH CO-OP / {}  Band: {}  {now:.2}s  P/Esc: pause",
-                    players[0].game.mode.name(),
-                    band(players)
-                );
+        if color && matches!(kind, CouchKind::Battle) {
+            write_colored_battle_header(
+                out,
+                players[0].game.score,
+                players[1].game.score,
+                now,
+                usize::from(w),
+            )?;
+        } else {
+            out.write_all(b"\x1b[H")?;
+            buf.panel_line.clear();
+            match kind {
+                CouchKind::Coop => {
+                    let _ = write!(
+                        buf.panel_line,
+                        "COUCH CO-OP / {}  Band: {}  {now:.2}s  P/Esc: pause",
+                        players[0].game.mode.name(),
+                        band(players)
+                    );
+                }
+                CouchKind::Battle => {
+                    let _ = write!(
+                        buf.panel_line,
+                        "BATTLE  {}  {now:.2}s  P/Esc: pause",
+                        battle_bar(players[0].game.score, players[1].game.score)
+                    );
+                }
             }
-            CouchKind::Battle => {
-                let _ = write!(
-                    buf.panel_line,
-                    "BATTLE  {}  {now:.2}s  P/Esc: pause",
-                    battle_bar(players[0].game.score, players[1].game.score)
-                );
-            }
+            write_truncated(out, &buf.panel_line, usize::from(w))?;
+            out.write_all(b"\x1b[K")?;
         }
-        out.write_all(b"\x1b[H")?;
-        write_truncated(out, &buf.panel_line, usize::from(w))?;
-        out.write_all(b"\x1b[K")?;
 
         let count = usize::from(h) - 7;
         let width = usize::from(w) / if only.is_some() { 1 } else { 2 };
+        let show_divider = color && only.is_none() && w >= 76;
         for (i, p) in players.iter().enumerate() {
             if only.is_some_and(|id| id != i) {
                 continue;
             }
             let col = 1 + if only.is_some() { 0 } else { i * width } + (width - 36) / 2;
             let g = &p.game;
+            let p_ink = if !color {
+                ""
+            } else if i == 0 {
+                "\x1b[1;96m"
+            } else {
+                "\x1b[1;95m"
+            };
+            let reset = if color { "\x1b[0m" } else { "" };
+
             // Keep the full track & difficulty legible while guaranteeing no wrap past pane width.
             buf.panel_line.clear();
             let choice = p.choice.to_string();
@@ -491,9 +667,9 @@ impl CouchFrame<'_> {
                 buf.panel_line.push(ch);
             }
             let _ = write!(buf.panel_line, " · {choice}");
-            write!(out, "\x1b[2;{col}H")?;
+            write!(out, "\x1b[2;{col}H{p_ink}")?;
             write_truncated(out, &buf.panel_line, width)?;
-            out.write_all(b"\x1b[K")?;
+            write!(out, "{reset}\x1b[K")?;
 
             let (held, whammy) = controls[i];
             // Reuse the solo board glyphs and hit feedback in a scratch buffer (0 allocs/frame).
@@ -530,7 +706,7 @@ impl CouchFrame<'_> {
 
             write!(
                 out,
-                "\x1b[{};{col}H{} pts · {} combo · ×{}\x1b[K",
+                "\x1b[{};{col}H{p_ink}{} pts{reset} · {} combo · ×{}\x1b[K",
                 count + 4,
                 g.score,
                 g.streak,
@@ -545,12 +721,21 @@ impl CouchFrame<'_> {
             )?;
             write!(out, "\x1b[{};{col}H", count + 6)?;
             if g.mode == Mode::Standard {
+                let sp_ink = if !color {
+                    ""
+                } else if g.power.active() {
+                    "\x1b[1;96m"
+                } else if g.power.ready() {
+                    "\x1b[1;93m"
+                } else {
+                    ""
+                };
                 write!(
                     out,
-                    "Power {}% {}",
+                    "{sp_ink}Power {}% {}{reset}",
                     g.power.percent(),
                     if g.power.active() {
-                        "ACTIVE"
+                        "★ ACTIVE"
                     } else if g.power.ready() {
                         "READY"
                     } else {
@@ -561,6 +746,12 @@ impl CouchFrame<'_> {
                 write!(out, "Timing {:.1}%", g.timing_percent())?;
             }
             out.write_all(b"\x1b[K")?;
+        }
+        if show_divider {
+            let mid = width;
+            for row in 2..=(count + 6) {
+                write!(out, "\x1b[{row};{mid}H\x1b[90m│\x1b[0m")?;
+            }
         }
         write!(
             out,
