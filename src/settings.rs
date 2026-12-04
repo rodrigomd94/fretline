@@ -1,11 +1,153 @@
 use crate::{game::Mode, input::Inputs, instrument::FretMask, theme::Theme};
 use crossterm::event::KeyCode;
+use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLibrary {
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if trimmed == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn validate_library_dir(raw: &str) -> Result<PathBuf, String> {
+    let expanded = expand_tilde(raw);
+    if expanded.as_os_str().is_empty() {
+        return Err("Folder path cannot be empty.".into());
+    }
+    let canon = expanded
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", expanded.display()))?;
+    fs::read_dir(&canon).map_err(|e| format!("{}: {e}", canon.display()))?;
+    Ok(canon)
+}
+
+fn saved_libraries_in(root: &Path) -> Result<Vec<LocalLibrary>, String> {
+    let json_path = root.join("libraries.json");
+    match fs::read_to_string(&json_path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("Invalid libraries.json: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Migrate legacy single-library file transparently.
+            match fs::read(root.join("library")) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    use std::os::unix::ffi::OsStringExt;
+                    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+                    Ok(vec![LocalLibrary {
+                        path,
+                        enabled: true,
+                    }])
+                }
+                Ok(_) => Ok(Vec::new()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_libraries_in(root: &Path, libs: &[LocalLibrary]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(libs).map_err(|e| e.to_string())?;
+    crate::atomic_write(&root.join("libraries.json"), json.as_bytes())
+        .map_err(|e| e.to_string())?;
+    // Keep legacy `~/.config/fretline/library` synced to the first enabled folder for compatibility.
+    let legacy = root.join("library");
+    if let Some(first) = libs.iter().find(|l| l.enabled) {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = crate::atomic_write(&legacy, first.path.as_os_str().as_bytes());
+    } else {
+        let _ = fs::remove_file(&legacy);
+    }
+    Ok(())
+}
+
+pub fn saved_libraries() -> Result<Vec<LocalLibrary>, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(Vec::new());
+    };
+    saved_libraries_in(&root)
+}
+
+pub fn save_libraries(libs: &[LocalLibrary]) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    save_libraries_in(&root, libs)
+}
+
+/// Canonicalize, validate, and remember a CLI library path (adding or enabling it in `libraries.json`).
+pub fn remember_cli_library(path: &Path) -> Result<PathBuf, String> {
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    fs::read_dir(&canon).map_err(|e| format!("{}: {e}", canon.display()))?;
+    if let Ok(mut libs) = saved_libraries() {
+        if let Some(existing) = libs.iter_mut().find(|l| l.path == canon) {
+            existing.enabled = true;
+        } else {
+            libs.push(LocalLibrary {
+                path: canon.clone(),
+                enabled: true,
+            });
+        }
+        if let Err(e) = save_libraries(&libs) {
+            eprintln!("Cannot remember library: {e}");
+        }
+    }
+    Ok(canon)
+}
+
+pub fn server_enabled() -> Result<bool, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(true);
+    };
+    match fs::read_to_string(root.join("song_server_enabled")) {
+        Ok(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid saved song_server_enabled setting".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn save_server_enabled(enabled: bool) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    crate::atomic_write(
+        &root.join("song_server_enabled"),
+        enabled.to_string().as_bytes(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn sources_summary(libs: &[LocalLibrary], server: Option<&str>, server_on: bool) -> String {
+    let local_count = libs.iter().filter(|l| l.enabled).count();
+    let has_server = server.is_some() && server_on;
+    match (local_count, has_server) {
+        (0, false) => "none enabled".into(),
+        (0, true) => "server only".into(),
+        (n, false) => format!("{n} local"),
+        (n, true) => format!("{n} local + server"),
+    }
+}
 
 fn parse_fps(raw: &str) -> Result<u16, String> {
     raw.trim()
@@ -247,6 +389,58 @@ fn controller_menu(inputs: &mut Inputs) -> Result<String, String> {
     }
 }
 
+fn edit_local_path(inputs: &mut Inputs, initial: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut value = initial
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut message = String::new();
+    let mut redraw = true;
+    let title = if initial.is_some() {
+        "EDIT LOCAL SONG LIBRARY"
+    } else {
+        "ADD LOCAL SONG LIBRARY"
+    };
+    loop {
+        if redraw {
+            let mut out = io::stdout().lock();
+            write!(
+                out,
+                "\x1b[H{title}\x1b[K\n\x1b[K\nFolder path: {value}▏\x1b[K\n\x1b[K\nEnter: save (supports ~/)   Esc: cancel\x1b[K\n{message}\x1b[K\x1b[J"
+            )
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
+        let batch = inputs
+            .events(true, |_, _, _, _| {})
+            .map_err(|e| e.to_string())?;
+        if inputs.quit {
+            return Ok(None);
+        }
+        if batch.resized {
+            redraw = true;
+        }
+        for key in batch.keys {
+            match key {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char(c) if !c.is_control() && value.len() < 4096 => value.push(c),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Enter => match validate_library_dir(&value) {
+                    Ok(canon) => return Ok(Some(canon)),
+                    Err(e) => message = e,
+                },
+                _ => continue,
+            }
+            redraw = true;
+        }
+        if !redraw {
+            inputs.wait(None);
+        }
+    }
+}
+
 fn edit_song_server(inputs: &mut Inputs) -> Result<(String, bool), String> {
     let initial = crate::remote::saved()?;
     let mut value = initial.clone().unwrap_or_default();
@@ -257,7 +451,7 @@ fn edit_song_server(inputs: &mut Inputs) -> Result<(String, bool), String> {
             let mut out = io::stdout().lock();
             write!(
                 out,
-                "\x1b[HSONG SERVER\x1b[K\n\x1b[K\nBase URL: {value}▏\x1b[K\n\x1b[K\nEnter: save   Empty URL: local library   Esc: cancel\x1b[K\n{message}\x1b[K\x1b[J"
+                "\x1b[HSONG SERVER\x1b[K\n\x1b[K\nBase URL: {value}▏\x1b[K\n\x1b[K\nEnter: save   Empty URL: remove server   Esc: cancel\x1b[K\n{message}\x1b[K\x1b[J"
             )
             .and_then(|()| out.flush())
             .map_err(|e| e.to_string())?;
@@ -288,10 +482,13 @@ fn edit_song_server(inputs: &mut Inputs) -> Result<(String, bool), String> {
                     match crate::remote::configure(Some(setting.as_ref())) {
                         Ok(()) => {
                             let updated = crate::remote::saved()?;
+                            if updated.is_some() {
+                                let _ = save_server_enabled(true);
+                            }
                             let changed = updated != initial;
                             return Ok((
                                 if changed {
-                                    "Song server updated; reloading library.".into()
+                                    "Song server updated.".into()
                                 } else {
                                     "Song server unchanged.".into()
                                 },
@@ -311,8 +508,230 @@ fn edit_song_server(inputs: &mut Inputs) -> Result<(String, bool), String> {
     }
 }
 
+fn libraries_menu(inputs: &mut Inputs) -> Result<(String, bool), String> {
+    let mut libs = saved_libraries()?;
+    let mut server = crate::remote::saved()?;
+    let mut srv_on = server_enabled()?;
+    let mut changed = false;
+    let mut row = 0usize;
+    let mut status = String::new();
+    let mut redraw = true;
+    let mut screen = String::with_capacity(1024);
+    loop {
+        let server_row = libs.len();
+        let add_row = server_row + 1;
+        let edit_srv_row = add_row + 1;
+        let back_row = edit_srv_row + 1;
+        let total = back_row + 1;
+        row = row.min(total - 1);
+
+        if redraw {
+            screen.clear();
+            let summary = sources_summary(&libs, server.as_deref(), srv_on);
+            let _ = writeln!(
+                screen,
+                "\x1b[HFRETLINE / SONG LIBRARIES  ({summary})\x1b[K\n\x1b[K"
+            );
+            for (i, lib) in libs.iter().enumerate() {
+                let mark = if lib.enabled { "✓" } else { " " };
+                let _ = writeln!(
+                    screen,
+                    "{} [{mark}] Local   {}\x1b[K",
+                    if i == row { "▶" } else { " " },
+                    lib.path.display()
+                );
+            }
+            let srv_mark = if server.is_some() && srv_on {
+                "✓"
+            } else {
+                " "
+            };
+            let srv_text = server.as_deref().unwrap_or("(not configured)");
+            let _ = writeln!(
+                screen,
+                "{} [{srv_mark}] Server  {srv_text}\x1b[K",
+                if row == server_row { "▶" } else { " " }
+            );
+            screen.push_str("\x1b[K\n");
+            for (i, label) in [
+                (add_row, "+ Add local song folder"),
+                (edit_srv_row, "✎ Edit song server URL"),
+                (back_row, "← Back to settings"),
+            ] {
+                let _ = writeln!(screen, "{} {label}\x1b[K", if i == row { "▶" } else { " " });
+            }
+            let _ = write!(
+                screen,
+                "\x1b[K\n{status}\x1b[K\nSpace/Enter/Green: toggle or choose · E: edit · D/Del: remove · Esc/Red: back\x1b[K\x1b[J"
+            );
+            let mut out = io::stdout().lock();
+            out.write_all(screen.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
+        let mut actions = Vec::new();
+        let batch = inputs
+            .events(true, |_, before, held, dir| {
+                let press = held.rising_edges(before);
+                if let Some(d) = dir {
+                    actions.push(if d { KeyCode::Down } else { KeyCode::Up });
+                } else if press.contains(FretMask::RED) {
+                    actions.push(KeyCode::Esc);
+                } else if press.contains(FretMask::GREEN) {
+                    actions.push(KeyCode::Enter);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if inputs.quit || batch.start_pressed {
+            return Ok((
+                if changed {
+                    "Song sources updated; reloading library.".into()
+                } else {
+                    String::new()
+                },
+                changed,
+            ));
+        }
+        if batch.resized {
+            redraw = true;
+        }
+        for k in actions.into_iter().chain(batch.keys) {
+            match k {
+                KeyCode::Up => row = (row + total - 1) % total,
+                KeyCode::Down => row = (row + 1) % total,
+                KeyCode::Esc => {
+                    return Ok((
+                        if changed {
+                            "Song sources updated; reloading library.".into()
+                        } else {
+                            String::new()
+                        },
+                        changed,
+                    ));
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if row < libs.len() {
+                        libs[row].enabled = !libs[row].enabled;
+                        save_libraries(&libs)?;
+                        changed = true;
+                        status = format!(
+                            "{}: {}",
+                            if libs[row].enabled {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            },
+                            libs[row].path.display()
+                        );
+                    } else if row == server_row {
+                        if server.is_some() {
+                            srv_on = !srv_on;
+                            save_server_enabled(srv_on)?;
+                            changed = true;
+                            status = if srv_on {
+                                "Song server enabled (combines with checked local folders).".into()
+                            } else {
+                                "Song server paused.".into()
+                            };
+                        } else {
+                            let (msg, srv_changed) = edit_song_server(inputs)?;
+                            status = msg;
+                            if srv_changed {
+                                server = crate::remote::saved()?;
+                                srv_on = server_enabled()?;
+                                changed = true;
+                            }
+                        }
+                    } else if row == add_row {
+                        if let Some(path) = edit_local_path(inputs, None)? {
+                            if let Some(existing) = libs.iter_mut().find(|l| l.path == path) {
+                                existing.enabled = true;
+                                status = format!("Already listed — enabled {}", path.display());
+                            } else {
+                                libs.push(LocalLibrary {
+                                    path: path.clone(),
+                                    enabled: true,
+                                });
+                                status = format!("Added {}", path.display());
+                            }
+                            save_libraries(&libs)?;
+                            changed = true;
+                        }
+                    } else if row == edit_srv_row {
+                        let (msg, srv_changed) = edit_song_server(inputs)?;
+                        status = msg;
+                        if srv_changed {
+                            server = crate::remote::saved()?;
+                            srv_on = server_enabled()?;
+                            changed = true;
+                        }
+                    } else {
+                        return Ok((
+                            if changed {
+                                "Song sources updated; reloading library.".into()
+                            } else {
+                                String::new()
+                            },
+                            changed,
+                        ));
+                    }
+                }
+                KeyCode::Char('e' | 'E') => {
+                    if row < libs.len() {
+                        let current = libs[row].path.clone();
+                        if let Some(updated) = edit_local_path(inputs, Some(&current))?
+                            && updated != current
+                        {
+                            // Avoid duplicates if editing to match another existing entry.
+                            if libs
+                                .iter()
+                                .enumerate()
+                                .any(|(idx, l)| idx != row && l.path == updated)
+                            {
+                                status = format!("{} is already listed.", updated.display());
+                            } else {
+                                libs[row].path = updated.clone();
+                                save_libraries(&libs)?;
+                                changed = true;
+                                status = format!("Updated folder to {}", updated.display());
+                            }
+                        }
+                    } else if row == server_row || row == edit_srv_row {
+                        let (msg, srv_changed) = edit_song_server(inputs)?;
+                        status = msg;
+                        if srv_changed {
+                            server = crate::remote::saved()?;
+                            srv_on = server_enabled()?;
+                            changed = true;
+                        }
+                    }
+                }
+                KeyCode::Char('d' | 'D') | KeyCode::Delete | KeyCode::Backspace => {
+                    if row < libs.len() {
+                        let removed = libs.remove(row);
+                        save_libraries(&libs)?;
+                        changed = true;
+                        status = format!("Removed {}", removed.path.display());
+                    } else if row == server_row && server.is_some() {
+                        crate::remote::configure(Some("off".as_ref()))?;
+                        server = None;
+                        changed = true;
+                        status = "Removed song server.".into();
+                    }
+                }
+                _ => continue,
+            }
+            redraw = true;
+        }
+        if !redraw {
+            inputs.wait(None);
+        }
+    }
+}
+
 pub struct SettingsOutcome {
-    pub server_changed: bool,
+    pub sources_changed: bool,
     pub mode: Mode,
     pub theme: Theme,
 }
@@ -322,12 +741,14 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
     let mut current_mode = mode()?;
     let mut current_theme = saved_theme()?;
     let mut failure = fail_enabled()?;
+    let mut libs = saved_libraries()?;
     let mut server = crate::remote::saved()?;
+    let mut srv_on = server_enabled()?;
     let mut offset = crate::calibrate::saved_offset_ms()?;
     let fps_env = std::env::var_os("FRETLINE_FPS").is_some();
     let theme_env = std::env::var_os("FRETLINE_THEME").is_some();
     let offset_env = std::env::var("FRETLINE_OFFSET_MS").ok();
-    let mut server_changed = false;
+    let mut sources_changed = false;
 
     const ITEM_COUNT: usize = 8;
     let mut row = 0usize;
@@ -364,9 +785,9 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 "Fail on empty rock meter: {}",
                 if failure { "ON" } else { "OFF" }
             );
-            let server_label = format!(
-                "Song server: {}",
-                server.as_deref().unwrap_or("off (local library)")
+            let sources_label = format!(
+                "Song libraries & server: {}",
+                sources_summary(&libs, server.as_deref(), srv_on)
             );
             for (i, label) in [
                 refresh.as_str(),
@@ -375,7 +796,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 "Controller mappings",
                 mode_label.as_str(),
                 fail_label.as_str(),
-                server_label.as_str(),
+                sources_label.as_str(),
                 "Back to library",
             ]
             .iter()
@@ -409,7 +830,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
         let active_theme = theme().unwrap_or(current_theme);
         if inputs.quit || batch.start_pressed {
             return Ok(SettingsOutcome {
-                server_changed,
+                sources_changed,
                 mode: current_mode,
                 theme: active_theme,
             });
@@ -423,7 +844,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 KeyCode::Down => row = (row + 1) % ITEM_COUNT,
                 KeyCode::Esc | KeyCode::F(2) => {
                     return Ok(SettingsOutcome {
-                        server_changed,
+                        sources_changed,
                         mode: current_mode,
                         theme: theme().unwrap_or(current_theme),
                     });
@@ -465,16 +886,18 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                         status = "Song failure setting saved.".into();
                     }
                     6 => {
-                        let (msg, changed) = edit_song_server(inputs)?;
+                        let (msg, changed) = libraries_menu(inputs)?;
                         status = msg;
                         if changed {
+                            libs = saved_libraries()?;
                             server = crate::remote::saved()?;
-                            server_changed = true;
+                            srv_on = server_enabled()?;
+                            sources_changed = true;
                         }
                     }
                     _ => {
                         return Ok(SettingsOutcome {
-                            server_changed,
+                            sources_changed,
                             mode: current_mode,
                             theme: theme().unwrap_or(current_theme),
                         });
@@ -486,7 +909,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
         }
         if inputs.quit {
             return Ok(SettingsOutcome {
-                server_changed,
+                sources_changed,
                 mode: current_mode,
                 theme: theme().unwrap_or(current_theme),
             });
@@ -509,5 +932,54 @@ mod tests {
         assert!(parse_fps("14").is_err());
         assert!(parse_fps("121").is_err());
         assert!(parse_fps("abc").is_err());
+    }
+
+    #[test]
+    fn migrates_legacy_library_and_persists_multiple_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        fs::write(cfg.join("library"), "/tmp/old-songs").unwrap();
+
+        let migrated = saved_libraries_in(cfg).unwrap();
+        assert_eq!(
+            migrated,
+            vec![LocalLibrary {
+                path: PathBuf::from("/tmp/old-songs"),
+                enabled: true,
+            }]
+        );
+
+        let updated = vec![
+            LocalLibrary {
+                path: PathBuf::from("/tmp/pack-a"),
+                enabled: false,
+            },
+            LocalLibrary {
+                path: PathBuf::from("/tmp/pack-b"),
+                enabled: true,
+            },
+            LocalLibrary {
+                path: PathBuf::from("/tmp/pack-c"),
+                enabled: true,
+            },
+        ];
+        save_libraries_in(cfg, &updated).unwrap();
+        assert_eq!(saved_libraries_in(cfg).unwrap(), updated);
+        assert_eq!(
+            fs::read_to_string(cfg.join("library")).unwrap(),
+            "/tmp/pack-b"
+        );
+        assert_eq!(
+            sources_summary(&updated, Some("http://127.0.0.1:8787"), true),
+            "2 local + server"
+        );
+        assert_eq!(
+            sources_summary(&updated, Some("http://127.0.0.1:8787"), false),
+            "2 local"
+        );
+        assert_eq!(
+            sources_summary(&[], Some("http://127.0.0.1:8787"), true),
+            "server only"
+        );
     }
 }

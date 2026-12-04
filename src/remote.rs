@@ -57,6 +57,7 @@ pub fn configure(arg: Option<&OsStr>) -> Result<(), String> {
     }
     let url = base(arg.to_str().ok_or("Invalid server URL")?)?;
     crate::atomic_write(&path, url.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = crate::settings::save_server_enabled(true);
     println!("Song server saved: {url}");
     Ok(())
 }

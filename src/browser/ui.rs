@@ -9,8 +9,8 @@ use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint as C, Layout},
-    style::{Modifier, Style},
-    text::Line,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{fmt::Write as _, io};
@@ -48,21 +48,23 @@ pub(super) struct View<'a> {
     pub theme: Theme,
     pub color: bool,
     pub art: Option<&'a [Line<'static>]>,
+    pub sources_label: &'a str,
+    pub show_badges: bool,
     pub status: &'a str,
 }
 
 fn format_details(song: &Song, mode: Mode) -> String {
+    let mut out = format!("Source: {}\n", song.source_label());
     if let Some(issue) = song.issue {
-        return issue.to_owned();
+        out.push_str(issue);
+        return out;
     }
     if song.parts.is_empty() {
-        return "Server song · Select to load tracks".into();
+        out.push_str("Select to load tracks from server");
+        return out;
     }
-    let mut out = String::new();
-    for (i, (part, levels)) in song.parts.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
+    for (part, levels) in &song.parts {
+        out.push('\n');
         let _ = write!(out, "{part}: ");
         for (j, &lvl) in levels.iter().enumerate() {
             if j > 0 {
@@ -87,17 +89,20 @@ fn format_details(song: &Song, mode: Mode) -> String {
 }
 
 fn format_compact_details(song: &Song) -> String {
+    let src = song.source_label();
     if let Some(issue) = song.issue {
-        return issue.to_owned();
+        return format!("{src} · {issue}");
     }
     if song.parts.is_empty() {
-        return "Server song · Select to load tracks".into();
+        return format!("{src} · Select to load tracks");
     }
-    song.parts
+    let parts = song
+        .parts
         .iter()
         .map(|(part, _)| part.to_string())
         .collect::<Vec<_>>()
-        .join(" / ")
+        .join(" / ");
+    format!("{src} · {parts}")
 }
 
 impl View<'_> {
@@ -112,7 +117,7 @@ impl View<'_> {
             bold
         };
         let title = format!(
-            " FRETLINE  /  LIBRARY    {} / {}   {}   [{}]{}",
+            " FRETLINE  /  LIBRARY    {} / {}   {}   [{}]   ({}){}",
             self.visible.len(),
             self.songs.len(),
             if self.filter.playable {
@@ -121,6 +126,7 @@ impl View<'_> {
                 "All songs"
             },
             self.game_mode.name(),
+            self.sources_label,
             if self.scanning { " · Scanning…" } else { "" }
         );
         f.render_widget(Paragraph::new(title).style(accent), head);
@@ -195,11 +201,25 @@ impl View<'_> {
                     .take(page_rows)
                     .map(|&i| {
                         let s = &self.songs[i];
-                        if s.issue.is_some() {
-                            ListItem::new(format!("{}  [unavailable]", s.title))
-                        } else {
-                            ListItem::new(s.title.as_str())
+                        let mut spans = Vec::with_capacity(3);
+                        if self.show_badges {
+                            let (tag, color) = if s.is_remote() {
+                                ("[SRV] ", Color::Cyan)
+                            } else {
+                                ("[LOC] ", Color::Green)
+                            };
+                            let style = if self.color {
+                                Style::default().fg(color).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            };
+                            spans.push(Span::styled(tag, style));
                         }
+                        spans.push(Span::raw(s.title.as_str()));
+                        if s.issue.is_some() {
+                            spans.push(Span::raw("  [unavailable]"));
+                        }
+                        ListItem::new(Line::from(spans))
                     })
                     .collect(),
                 self.cursor - start,

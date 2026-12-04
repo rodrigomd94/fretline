@@ -12,6 +12,7 @@ use crate::{
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -30,8 +31,14 @@ struct Song {
 }
 
 enum Source {
-    Local(PathBuf),
-    Remote(crate::remote::Entry),
+    Local {
+        dir: PathBuf,
+        library_name: String,
+    },
+    Remote {
+        entry: crate::remote::Entry,
+        host: String,
+    },
 }
 
 struct SelectedChart {
@@ -41,12 +48,23 @@ struct SelectedChart {
 }
 
 impl Song {
+    fn is_remote(&self) -> bool {
+        matches!(self.source, Source::Remote { .. })
+    }
+
+    fn source_label(&self) -> String {
+        match &self.source {
+            Source::Local { library_name, .. } => format!("Local · {library_name}"),
+            Source::Remote { host, .. } => format!("Server · {host}"),
+        }
+    }
+
     fn prepare(
         &mut self,
         index: usize,
         selected: &mut Option<SelectedChart>,
     ) -> Result<(), String> {
-        let Source::Remote(entry) = &self.source else {
+        let Source::Remote { entry, .. } = &self.source else {
             return Ok(());
         };
         if selected.as_ref().is_some_and(|c| c.index == index) {
@@ -69,8 +87,8 @@ impl Song {
         selected: &'a Option<SelectedChart>,
     ) -> (&'a Path, Option<&'a str>, Option<&'a Chart>) {
         match &self.source {
-            Source::Local(dir) => (dir, None, None),
-            Source::Remote(entry) => {
+            Source::Local { dir, .. } => (dir, None, None),
+            Source::Remote { entry, .. } => {
                 let cached = selected
                     .as_ref()
                     .expect("chart prepared before track selection");
@@ -99,6 +117,7 @@ fn levels(tracks: &crate::Parts) -> Vec<(Instrument, Vec<usize>)> {
 
 fn describe(
     dir: &Path,
+    library_name: &str,
     files: &SongFiles,
     audio_names: &[String],
     art_path: Option<PathBuf>,
@@ -146,7 +165,10 @@ fn describe(
     );
     let title_lower = title.to_lowercase();
     Some(Song {
-        source: Source::Local(dir.to_owned()),
+        source: Source::Local {
+            dir: dir.to_owned(),
+            library_name: library_name.to_owned(),
+        },
         title,
         title_lower,
         parts,
@@ -156,73 +178,106 @@ fn describe(
     })
 }
 
-/// Single-`read_dir` directory traversal: discovers chart/INI files, playable audio stems,
-/// album art, and subdirectories in one pass per directory.
-fn scan(root: PathBuf, tx: mpsc::SyncSender<Song>) {
-    let mut dirs = vec![root];
-    let mut audio_names = Vec::new();
-    let mut children = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut files = SongFiles::default();
-        let mut art_path = None;
-        audio_names.clear();
-        children.clear();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if ft.is_dir() {
-                children.push(path);
-            } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
-                && let Ok(name) = entry.file_name().into_string()
-            {
-                if art_path.is_none() && is_album_art_filename(&name) {
-                    art_path = Some(path.clone());
-                }
-                files.consider(&name, path);
-                audio_names.push(name);
-            }
-        }
-        if let Some(song) = describe(&dir, &files, &audio_names, art_path)
-            && tx.send(song).is_err()
-        {
-            return;
-        }
-        children.sort_unstable();
-        dirs.extend(children.drain(..).rev());
-    }
+enum LoadEvent {
+    Song(Box<Song>),
+    Warning(String),
 }
 
-fn root_path(arg: Option<&Path>) -> Result<PathBuf, String> {
-    let config = crate::config_dir().map(|p| p.join("library"));
-    let root = match arg {
-        Some(p) => p.to_owned(),
-        None => config
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .map(|bytes| {
-                use std::os::unix::ffi::OsStringExt;
-                PathBuf::from(std::ffi::OsString::from_vec(bytes))
-            })
-            .ok_or("First use: fretline browse <songs-folder>")?,
-    };
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", root.display()))?;
-    fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    if arg.is_some()
-        && let Some(p) = config
-    {
-        use std::os::unix::ffi::OsStrExt;
-        if let Err(e) = crate::atomic_write(&p, root.as_os_str().as_bytes()) {
-            eprintln!("Cannot remember library: {e}");
+fn folder_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(clean_text)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn server_host(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    clean_text(rest.split('/').next().unwrap_or(rest))
+}
+
+/// Single-`read_dir` directory traversal across one or more local roots (deduplicating
+/// overlapping canonical directories) plus optional remote song server catalog fetch.
+fn scan_sources(roots: Vec<PathBuf>, remote_url: Option<String>, tx: mpsc::SyncSender<LoadEvent>) {
+    let mut visited = HashSet::<PathBuf>::new();
+    let mut audio_names = Vec::new();
+    let mut children = Vec::new();
+    for root in roots {
+        let library_name = folder_label(&root);
+        let mut dirs = vec![root];
+        while let Some(dir) = dirs.pop() {
+            let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if !visited.insert(canon) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files = SongFiles::default();
+            let mut art_path = None;
+            audio_names.clear();
+            children.clear();
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if ft.is_dir() {
+                    children.push(path);
+                } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+                    && let Ok(name) = entry.file_name().into_string()
+                {
+                    if art_path.is_none() && is_album_art_filename(&name) {
+                        art_path = Some(path.clone());
+                    }
+                    files.consider(&name, path);
+                    audio_names.push(name);
+                }
+            }
+            if let Some(song) = describe(&dir, &library_name, &files, &audio_names, art_path)
+                && tx.send(LoadEvent::Song(Box::new(song))).is_err()
+            {
+                return;
+            }
+            children.sort_unstable();
+            dirs.extend(children.drain(..).rev());
         }
     }
-    Ok(root)
+    if let Some(url) = remote_url {
+        let host = server_host(&url);
+        match crate::remote::catalog(&url) {
+            Ok(catalog) => {
+                for entry in catalog {
+                    let title = clean_text(&entry.title);
+                    let title_lower = title.to_lowercase();
+                    let song = Song {
+                        title,
+                        title_lower,
+                        source: Source::Remote {
+                            entry,
+                            host: host.clone(),
+                        },
+                        parts: vec![],
+                        hash: None,
+                        art_path: None,
+                        issue: None,
+                    };
+                    if tx.send(LoadEvent::Song(Box::new(song))).is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(LoadEvent::Warning(format!(
+                    "Server unreachable ({host}): {}",
+                    clean_text(&e)
+                )));
+            }
+        }
+    }
 }
 
 enum Action {
@@ -324,53 +379,105 @@ enum Page {
 
 struct LoadedSource {
     songs: Vec<Song>,
-    rx: Option<mpsc::Receiver<Song>>,
+    rx: Option<mpsc::Receiver<LoadEvent>>,
     scanning: bool,
+    sources_label: String,
+    show_badges: bool,
+    initial_status: String,
 }
 
-fn load_source(arg: Option<&Path>) -> Result<LoadedSource, String> {
-    let server = match arg {
-        None => crate::remote::saved()?,
-        Some(p) => p
+fn load_source(arg: Option<&Path>, allow_empty: bool) -> Result<LoadedSource, String> {
+    if let Some(p) = arg {
+        if let Some(url) = p
             .to_str()
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            .map(str::to_owned),
-    };
-    if let Some(url) = server {
-        eprintln!("Fetching song catalog from {url}…");
-        let catalog = crate::remote::catalog(&url)?;
-        let mut songs: Vec<Song> = catalog
-            .into_iter()
-            .map(|e| {
-                let title = clean_text(&e.title);
-                let title_lower = title.to_lowercase();
-                Song {
-                    title,
-                    title_lower,
-                    source: Source::Remote(e),
-                    parts: vec![],
-                    hash: None,
-                    art_path: None,
-                    issue: None,
-                }
-            })
-            .collect();
-        songs.sort_by(|a, b| a.title_lower.cmp(&b.title_lower));
-        Ok(LoadedSource {
-            songs,
-            rx: None,
-            scanning: false,
-        })
-    } else {
-        let root = root_path(arg)?;
+        {
+            let url = url.to_owned();
+            let (tx, rx) = mpsc::sync_channel(64);
+            thread::spawn(move || scan_sources(Vec::new(), Some(url), tx));
+            return Ok(LoadedSource {
+                songs: Vec::new(),
+                rx: Some(rx),
+                scanning: true,
+                sources_label: "server only".into(),
+                show_badges: true,
+                initial_status: String::new(),
+            });
+        }
+        let root = crate::settings::remember_cli_library(p)?;
         let (tx, rx) = mpsc::sync_channel(64);
-        thread::spawn(move || scan(root, tx));
-        Ok(LoadedSource {
+        thread::spawn(move || scan_sources(vec![root], None, tx));
+        return Ok(LoadedSource {
             songs: Vec::new(),
             rx: Some(rx),
             scanning: true,
-        })
+            sources_label: "1 local".into(),
+            show_badges: false,
+            initial_status: String::new(),
+        });
     }
+
+    let libs = crate::settings::saved_libraries()?;
+    let server_url = crate::remote::saved()?;
+    let server_on = crate::settings::server_enabled()?;
+    let active_server = server_url.clone().filter(|_| server_on);
+    let enabled_roots: Vec<PathBuf> = libs
+        .iter()
+        .filter(|l| l.enabled)
+        .map(|l| l.path.clone())
+        .collect();
+    let sources_label = crate::settings::sources_summary(&libs, server_url.as_deref(), server_on);
+    let show_badges = active_server.is_some();
+
+    if enabled_roots.is_empty() && active_server.is_none() {
+        if !allow_empty && libs.is_empty() && server_url.is_none() {
+            return Err("First use: fretline browse <songs-folder>".into());
+        }
+        return Ok(LoadedSource {
+            songs: Vec::new(),
+            rx: None,
+            scanning: false,
+            sources_label,
+            show_badges: false,
+            initial_status: "No song sources enabled — press F2 to add or enable a library.".into(),
+        });
+    }
+
+    let mut missing = Vec::new();
+    let mut valid_roots = Vec::new();
+    for r in enabled_roots {
+        if fs::read_dir(&r).is_ok() {
+            valid_roots.push(r);
+        } else {
+            missing.push(r.display().to_string());
+        }
+    }
+    let initial_status = if missing.is_empty() {
+        String::new()
+    } else {
+        format!("Skipped unreachable folder: {}", missing.join(", "))
+    };
+    if valid_roots.is_empty() && active_server.is_none() {
+        return Ok(LoadedSource {
+            songs: Vec::new(),
+            rx: None,
+            scanning: false,
+            sources_label,
+            show_badges: false,
+            initial_status,
+        });
+    }
+
+    let (tx, rx) = mpsc::sync_channel(64);
+    thread::spawn(move || scan_sources(valid_roots, active_server, tx));
+    Ok(LoadedSource {
+        songs: Vec::new(),
+        rx: Some(rx),
+        scanning: true,
+        sources_label,
+        show_badges,
+        initial_status,
+    })
 }
 
 struct ArtCache {
@@ -465,7 +572,10 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
         mut songs,
         mut rx,
         mut scanning,
-    } = load_source(arg)?;
+        mut sources_label,
+        mut show_badges,
+        initial_status,
+    } = load_source(arg, false)?;
     let mut guitar = Inputs::connect().map_err(|e| e.to_string())?;
     let mut ui = ui::Screen::open().map_err(|e| e.to_string())?;
     let mut game_mode = crate::settings::mode()?;
@@ -476,25 +586,34 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut filter = Filter::default();
     let (mut cursor, mut page) = (0usize, Page::Songs);
     let mut redraw = true;
-    let mut status = String::new();
+    let mut status = initial_status;
     let mut page_step = 10isize;
     loop {
         if scanning && let Some(chan) = &rx {
             for _ in 0..64 {
                 match chan.try_recv() {
-                    Ok(s) => {
+                    Ok(LoadEvent::Song(s)) => {
+                        let s = *s;
                         if filter.matches(&s) {
                             visible.push(songs.len());
                         }
                         songs.push(s);
                         redraw = true;
                     }
+                    Ok(LoadEvent::Warning(msg)) => {
+                        status = msg;
+                        redraw = true;
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         scanning = false;
-                        // Sort local songs alphabetically once scanning finishes, keeping selection.
+                        // Sort combined songs alphabetically once scanning finishes, keeping selection.
                         let current_title = visible.get(cursor).map(|&i| songs[i].title.clone());
-                        songs.sort_by(|a, b| a.title_lower.cmp(&b.title_lower));
+                        songs.sort_by(|a, b| {
+                            a.title_lower
+                                .cmp(&b.title_lower)
+                                .then_with(|| a.is_remote().cmp(&b.is_remote()))
+                        });
                         visible.clear();
                         visible.extend((0..songs.len()).filter(|&i| filter.matches(&songs[i])));
                         if let Some(t) = current_title {
@@ -538,6 +657,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 theme,
                 color,
                 art: art_cache.current(wanted_art),
+                sources_label: &sources_label,
+                show_badges,
                 status: &status,
             };
             let area = ui
@@ -634,21 +755,27 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                         return Ok(());
                     }
                     guitar.clear_keys();
-                    if outcome.server_changed && arg.is_none() {
-                        match load_source(None) {
+                    if outcome.sources_changed {
+                        match load_source(None, true) {
                             Ok(loaded) => {
                                 songs = loaded.songs;
                                 rx = loaded.rx;
                                 scanning = loaded.scanning;
+                                sources_label = loaded.sources_label;
+                                show_badges = loaded.show_badges;
                                 visible = (0..songs.len()).collect();
                                 selected = None;
                                 filter = Filter::default();
                                 cursor = 0;
                                 page = Page::Songs;
-                                status = "Library source reloaded.".into();
+                                status = if loaded.initial_status.is_empty() {
+                                    format!("Reloaded song sources ({sources_label}).")
+                                } else {
+                                    loaded.initial_status
+                                };
                             }
                             Err(e) => {
-                                status = format!("Could not reload source: {}", clean_text(&e));
+                                status = format!("Could not reload sources: {}", clean_text(&e));
                             }
                         }
                     }
@@ -798,7 +925,10 @@ mod tests {
 
     fn fake_song(title: &str, issue: Option<&'static str>) -> Song {
         Song {
-            source: Source::Local(PathBuf::new()),
+            source: Source::Local {
+                dir: PathBuf::new(),
+                library_name: "songs".into(),
+            },
             title: title.into(),
             title_lower: title.to_lowercase(),
             parts: vec![],
@@ -850,10 +980,48 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("song.ogg"), b"").unwrap();
         let files = SongFiles::from_dir(dir.path()).unwrap();
-        let song = describe(dir.path(), &files, &["song.ogg".into()], None).unwrap();
+        let song = describe(dir.path(), "my-pack", &files, &["song.ogg".into()], None).unwrap();
         assert_eq!(song.title, "Band — Clean");
+        assert_eq!(song.source_label(), "Local · my-pack");
         assert_eq!(song.issue, None);
         assert_eq!(song.parts, vec![(Instrument::Lead, vec![3])]);
         assert!(song.hash.is_some());
+    }
+
+    #[test]
+    fn scan_sources_combines_multiple_roots_and_deduplicates_overlaps() {
+        let root = tempfile::tempdir().unwrap();
+        let pack_a = root.path().join("pack_a");
+        let song_1 = pack_a.join("song1");
+        let pack_b = root.path().join("pack_b");
+        let song_2 = pack_b.join("song2");
+        fs::create_dir_all(&song_1).unwrap();
+        fs::create_dir_all(&song_2).unwrap();
+        for (dir, name) in [(&song_1, "Alpha"), (&song_2, "Beta")] {
+            fs::write(
+                dir.join("notes.chart"),
+                format!("[Song]\nName = {name}\nResolution = 192\n[ExpertSingle]\n0 = N 0 0\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("song.ogg"), b"").unwrap();
+        }
+        let (tx, rx) = mpsc::sync_channel(16);
+        // Pass both `pack_a` and parent `root` -> overlapping `song1` must only appear once.
+        scan_sources(vec![pack_a, root.path().to_path_buf()], None, tx);
+        let mut found: Vec<_> = rx
+            .into_iter()
+            .filter_map(|e| match e {
+                LoadEvent::Song(s) => {
+                    let label = s.source_label();
+                    Some((s.title, label))
+                }
+                LoadEvent::Warning(_) => None,
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "Alpha");
+        assert_eq!(found[0].1, "Local · pack_a");
+        assert_eq!(found[1].0, "Beta");
     }
 }
