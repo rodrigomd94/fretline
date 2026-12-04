@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-linux:
     name: Build (${{ matrix.target }})
     strategy:
       fail-fast: true
@@ -19,24 +19,10 @@ jobs:
           # (Raspberry Pi OS Bookworm) and newer Linux distributions.
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            goos: linux
             goarch: amd64
-            native_test: true
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-            goos: linux
             goarch: arm64
-            native_test: true
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            goos: darwin
-            goarch: arm64
-            native_test: true
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            goos: darwin
-            goarch: amd64
-            native_test: false
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -53,8 +39,7 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.mod
 
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
+      - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Verify tag matches Cargo.toml version
@@ -69,20 +54,14 @@ jobs:
       - name: Run Rust checks
         run: |
           cargo fmt --check
-          if [ "${{ matrix.native_test }}" = "true" ]; then
-            cargo test --locked --target "${{ matrix.target }}"
-          else
-            cargo check --tests --locked --target "${{ matrix.target }}"
-          fi
+          cargo test --locked --target "${{ matrix.target }}"
           cargo clippy --locked --target "${{ matrix.target }}" --all-targets -- -D warnings
 
       - name: Build and package fretline
         run: |
           cargo build --release --locked --target "${{ matrix.target }}"
           bin="target/${{ matrix.target }}/release/fretline"
-          if [ "${{ matrix.native_test }}" = "true" ]; then
-            test "$("$bin" --version)" = "fretline ${VERSION}"
-          fi
+          test "$("$bin" --version)" = "fretline ${VERSION}"
           mkdir -p dist
           tar -czf "dist/fretline-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
             -C "$(dirname "$bin")" fretline
@@ -90,13 +69,11 @@ jobs:
       - name: Test and package fretline-server
         working-directory: server
         run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            go test ./...
-          fi
+          go test ./...
           go vet ./...
-          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
+          CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" \
             go build -ldflags="-s -w" -o ../dist/fretline-server .
-          tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" \
+          tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz" \
             -C ../dist fretline-server
           rm -f ../dist/fretline-server
 
@@ -106,9 +83,74 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: Build (macOS Apple Silicon + Intel)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.mod
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Run Rust checks (arm64 + x86_64)
+        run: |
+          cargo fmt --check
+          cargo test --locked --target aarch64-apple-darwin
+          cargo clippy --locked --target aarch64-apple-darwin --all-targets -- -D warnings
+          cargo check --tests --locked --target x86_64-apple-darwin
+          cargo clippy --locked --target x86_64-apple-darwin --all-targets -- -D warnings
+
+      - name: Build and package fretline (arm64 + x86_64)
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --target aarch64-apple-darwin
+          test "$(target/aarch64-apple-darwin/release/fretline --version)" = "fretline ${VERSION}"
+          tar -czf "dist/fretline-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" \
+            -C target/aarch64-apple-darwin/release fretline
+
+          cargo build --release --locked --target x86_64-apple-darwin
+          tar -czf "dist/fretline-${GITHUB_REF_NAME}-x86_64-apple-darwin.tar.gz" \
+            -C target/x86_64-apple-darwin/release fretline
+
+      - name: Package fretline-server (arm64 + amd64)
+        working-directory: server
+        run: |
+          go vet ./...
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" \
+              go build -ldflags="-s -w" -o ../dist/fretline-server .
+            tar -czf "../dist/fretline-server-${GITHUB_REF_NAME}-darwin-${arch}.tar.gz" \
+              -C ../dist fretline-server
+            rm -f ../dist/fretline-server
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
