@@ -5,38 +5,89 @@ unpacked Clone Hero or YARG songs and play with a keyboard or guitar controller.
 Play solo, or bring a friend: you can take lead on Expert while they play bass
 on Easy, as long as the song includes both tracks.
 
-**Low on disk space?** [Run a separate song server](server/README.md) and
-stream tracks over HTTP, or keep using a local song folder as before.
+<p align="center">
+  <img src="docs/media/gameplay.gif" alt="Fretline terminal gameplay showing smooth scrolling, Braille hit flames, Star Power, YARG timing gauge, and animated Rock and Multiplier HUD" width="840" />
+</p>
 
-## Play your first song
+## Highlights
 
-You'll need a current stable [Rust toolchain](https://rustup.rs/) (1.89+), a C
-linker, FFmpeg with `ffplay`, and `curl` (for remote song servers). On Debian
-or Raspberry Pi OS, `build-essential`, `ffmpeg`, and `curl` provide those
-tools.
+- **Smooth terminal highway:** Sub-row half-block scrolling (`▀`/`▄`) with YARG-inspired Braille hit flame plumes, white-hot `ON TIME` impacts, live sustain fire collars, 5-lane open-note shockwaves, and contrasting miss recoil.
+- **Responsive HUD:** Centered early/late millisecond timing gauge, 80-step eighth-block Rock meter, multiplier tier-up/milestone/break effects, and themed Pause & Song Results cards with star ratings, grades, and Full Combo badges.
+- **5 built-in themes:** `Default`, `CRT Green`, `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` — cycle anytime with **V** in the library or pause menu, or via `--theme`.
+- **Couch co-op & multi-monitor:** Split-screen two-player on one terminal, or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2`.
+- **Terminal-native extras:** Half-block album art in the library, asciinema v2 `.cast` replay recording (`--record`), ASCII tablature export (`fretline tab`), machine-readable `--json` output, and low-CPU Raspberry Pi support.
 
-From the repository folder, run:
+<table>
+  <tr>
+    <td align="center"><img src="docs/media/synthwave.png" alt="Synthwave theme during Star Power" width="280" /><br /><sub><b>Synthwave theme &amp; Star Power</b></sub></td>
+    <td align="center"><img src="docs/media/pause.png" alt="Themed Pause menu with live progress and theme switcher" width="280" /><br /><sub><b>Pause menu &amp; mid-song theme switch</b></sub></td>
+    <td align="center"><img src="docs/media/results.png" alt="Full Combo Song Results card" width="280" /><br /><sub><b>Song results &amp; Full Combo card</b></sub></td>
+  </tr>
+</table>
+
+## Install
+
+Fretline only needs `ffmpeg` (with `ffplay`) at runtime, plus `curl` if you
+stream from a remote song server:
+
+```sh
+sudo apt install ffmpeg curl
+```
+
+### Option 1: Download a prebuilt release (recommended)
+
+Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
+[GitHub Releases](https://github.com/rodrigomd94/fretline/releases/latest) page —
+no Rust toolchain required:
+
+```sh
+# Replace v0.3.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+VERSION=v0.3.0
+TARGET=x86_64-unknown-linux-gnu
+
+curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/fretline-${VERSION}-${TARGET}.tar.gz"
+tar -xzf "fretline-${VERSION}-${TARGET}.tar.gz"
+install -Dm755 fretline "$HOME/.local/bin/fretline"
+```
+
+Prebuilt `fretline-server` binaries and `SHA256SUMS` are also attached to every
+release. If `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"`
+to your shell profile (or install to `/usr/local/bin/fretline` with `sudo`).
+
+### Option 2: Build from source
+
+You'll need a current stable [Rust toolchain](https://rustup.rs/) (1.89+) and a
+C linker (`build-essential` on Debian / Raspberry Pi OS):
 
 ```sh
 cargo install --locked --path .
+```
+
+If the shell can't find `fretline` after `cargo install`, add `$HOME/.cargo/bin`
+to your `PATH`.
+
+## Play your first song
+
+Point Fretline at the folder that holds your unpacked Clone Hero / YARG songs:
+
+```sh
 fretline browse "/path/to/your/songs"
 ```
 
-Replace the path with the folder that holds your songs. Fretline remembers it:
-next time, just run `fretline browse`. If the shell can't find `fretline` after
-installation, add `$HOME/.cargo/bin` to your `PATH`. Run `fretline --help` for
-all commands and environment variables.
+Fretline remembers your library path — next time, just run `fretline browse`.
+**Low on disk space?** [Run a separate song server](server/README.md) and
+stream tracks over HTTP instead.
 
 1. Type part of an artist or song title to search. Use **↑/↓** (or **PgUp/PgDn**,
    **Home/End**) and **Enter** — or **strum** and the **green fret** — to select
-   a song. The detail panel shows charted instruments, difficulties, and saved
-   personal bests.
+   a song. The detail panel shows album art, charted instruments, difficulties,
+   and saved personal bests.
 2. Choose **Solo**, then an instrument and difficulty. You'll only see parts
    that are charted; if there's only one instrument, Fretline skips that step.
 3. Hold the matching frets and strum as the notes reach the **hit line**.
-   On a keyboard, **A S D F G** are the frets, from green to orange, and
-   **Space** strums. If your terminal doesn't report key releases, tap a fret
-   to toggle it; **0** clears all frets.
+   On a keyboard, **A S D F G** are the frets (green → orange) and **Space**
+   strums. If your terminal doesn't report key releases, tap a fret to toggle
+   it; **0** clears all frets.
 
 Using a Santroller guitar? Connect it before opening the library. Fretline
 prompts you to map its controls on first use and saves the bindings. For
@@ -54,16 +105,17 @@ One terminal of at least **72 columns × 12 rows** shows both highways. The song
 plays once, either player can pause, and the results show both scores and the
 band total. Co-op is no-fail and doesn't change solo records.
 
-**Have a second monitor?** Once you're in couch setup, run this in another
-terminal on the same machine, as the same user:
+**Have a second monitor (or second machine)?** Once you're in couch setup, run
+this in another terminal on the same machine as the same user:
 
 ```sh
 fretline attach --player 2
 ```
 
 Move that window to the second monitor, then **focus the original terminal** for
-keyboard input. The second window only displays P2. Close it to bring both
-highways back, or run the command again to reattach mid-song. No tmux required.
+keyboard input. Close it to bring both highways back, or re-run it to reattach
+mid-song (no tmux required). You can also stream P2 over TCP/SSH with
+`FRETLINE_ATTACH_TCP` — see the [player reference](docs/reference.md).
 
 ## Useful shortcuts
 
@@ -71,14 +123,30 @@ highways back, or run the command again to reattach mid-song. No tmux required.
 | --- | --- |
 | Show only playable songs | **F3** or **yellow** in the library |
 | Open settings or test a controller | **F2** or **blue** in the library |
-| Pause a song | **P**, **Esc**, or mapped **Start** |
-| Retry a tricky passage | **Practice the last 10 seconds** in the solo pause menu |
-| Activate star power | **Enter** or the mapped star power button when the meter reads **READY** |
+| Cycle visual theme | **V** in the library or pause menu |
+| Pause / restart / practice last 10s | **P**, **Esc**, or mapped **Start** |
+| Activate star power | **Enter** or mapped star power button when **READY** |
 | Go back one menu | **Esc** or **red** |
 
-If the notes consistently feel early or late, run `fretline calibrate` and tap
+If notes consistently feel early or late, run `fretline calibrate` and tap
 along to the clicks using your usual audio output.
 
-The [player reference](docs/reference.md) covers song formats, direct play and
-practice commands, note symbols, scoring, controller profiles, and Raspberry Pi
-performance checks.
+## Extra CLI tools
+
+```sh
+# Record a terminal replay (.cast, playable with asciinema play)
+fretline play "/path/to/song" --theme synthwave --record run.cast
+
+# Export a chart to readable ASCII guitar tablature
+fretline tab "/path/to/song" lead expert
+
+# Machine-readable song inspection or play summary
+fretline inspect --json "/path/to/song"
+```
+
+## Documentation
+
+- [Player reference](docs/reference.md) — song formats, CLI flags, themes, scoring, controller profiles, and tuning
+- [Raspberry Pi / ARM appliance guide](docs/pi-appliance.md) — auto-login kiosk setup, Bluetooth controllers, and 60 FPS tuning
+- [Song server guide](server/README.md) — stream songs over HTTP from another machine
+- [Release process](docs/releases.md) — automated multi-arch GitHub Releases
