@@ -82,8 +82,7 @@ impl PreviewPlayer {
         }
     }
 
-    pub fn start_local(&mut self, dir: &Path, preview_start_ms: Option<u64>) {
-        self.stop();
+    fn build_local_command(dir: &Path, preview_start_ms: Option<u64>) -> Option<Command> {
         let mut cmd = Command::new("ffplay");
         cmd.current_dir(dir)
             .args([
@@ -93,7 +92,9 @@ impl PreviewPlayer {
                 "quiet",
                 "-nostats",
                 "-volume",
-                "65",
+                "70",
+                "-protocol_whitelist",
+                "file",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -102,10 +103,12 @@ impl PreviewPlayer {
             cmd.args([
                 "-t",
                 "20",
-                "-af",
-                "afade=t=in:d=0.6,afade=t=out:st=18:d=2",
+                "-i",
                 &preview_file,
+                "-af",
+                "asetpts=PTS-STARTPTS,afade=t=in:d=0.6,afade=t=out:st=18:d=2",
             ]);
+            Some(cmd)
         } else if let Ok(audio) = SongAudio::discover(dir) {
             let start = preview_start_ms.map_or(20.0, |ms| ms as f64 / 1000.0);
             let duration = 18.0;
@@ -115,25 +118,30 @@ impl PreviewPlayer {
                     &format!("{start:.3}"),
                     "-t",
                     &format!("{duration:.3}"),
-                    "-af",
-                    "afade=t=in:d=0.6,afade=t=out:st=16:d=2",
+                    "-i",
                     &audio.stems[0].1,
+                    "-af",
+                    "asetpts=PTS-STARTPTS,afade=t=in:d=0.6,afade=t=out:st=16:d=2",
                 ]);
             } else {
                 let files: Vec<String> = audio.stems.iter().map(|(_, f)| f.clone()).collect();
                 let mut graph = SongAudio::lavfi_graph(&files, start, Some(start + duration), 1.0);
                 graph.push_str(",afade=t=in:d=0.6,afade=t=out:st=16:d=2");
-                cmd.args(["-f", "lavfi", &graph]);
+                cmd.args(["-filter_threads", "1", "-f", "lavfi", "-i", &graph]);
             }
+            Some(cmd)
         } else {
-            return;
+            None
         }
-        self.child = cmd.spawn().ok();
     }
 
-    pub fn start_remote(&mut self, url: &str, preview_start_ms: Option<u64>) {
-        self.stop();
+    fn build_remote_command(url: &str, preview_start_ms: Option<u64>) -> Command {
         let start = preview_start_ms.map_or(20.0, |ms| ms as f64 / 1000.0);
+        let protocols = if url.starts_with("https://") {
+            "https,tcp,tls"
+        } else {
+            "http,tcp"
+        };
         let mut cmd = Command::new("ffplay");
         cmd.args([
             "-nodisp",
@@ -142,19 +150,36 @@ impl PreviewPlayer {
             "quiet",
             "-nostats",
             "-volume",
-            "65",
+            "70",
+            "-protocol_whitelist",
+            protocols,
             "-ss",
             &format!("{start:.3}"),
             "-t",
             "18",
-            "-af",
-            "afade=t=in:d=0.6,afade=t=out:st=16:d=2",
+            "-i",
             url,
+            "-af",
+            "asetpts=PTS-STARTPTS,afade=t=in:d=0.6,afade=t=out:st=16:d=2",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        self.child = cmd.spawn().ok();
+        cmd
+    }
+
+    pub fn start_local(&mut self, dir: &Path, preview_start_ms: Option<u64>) {
+        self.stop();
+        if let Some(mut cmd) = Self::build_local_command(dir, preview_start_ms) {
+            self.child = cmd.spawn().ok();
+        }
+    }
+
+    pub fn start_remote(&mut self, url: &str, preview_start_ms: Option<u64>) {
+        self.stop();
+        self.child = Self::build_remote_command(url, preview_start_ms)
+            .spawn()
+            .ok();
     }
 }
 
@@ -468,5 +493,58 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-ss", "12.5"]));
         assert!(args.windows(2).any(|w| w == ["-t", "7.5"]));
         assert!(args.windows(2).any(|w| w == ["-threads", "1"]));
+    }
+
+    #[test]
+    fn preview_commands_reset_pts_before_fade_on_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("song.ogg"), b"").unwrap();
+        let single = PreviewPlayer::build_local_command(dir.path(), Some(45_000)).unwrap();
+        let args: Vec<_> = single
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["-ss", "45.000"]));
+        assert!(
+            args.iter()
+                .any(|a| a.contains("asetpts=PTS-STARTPTS,afade=t=in:d=0.6,afade=t=out:st=16:d=2"))
+        );
+
+        fs::write(dir.path().join("guitar.ogg"), b"").unwrap();
+        let multi = PreviewPlayer::build_local_command(dir.path(), None).unwrap();
+        let m_args: Vec<_> = multi
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(m_args.windows(2).any(|w| w == ["-f", "lavfi"]));
+        assert!(
+            m_args
+                .iter()
+                .any(|a| a.contains("asetpts=PTS-STARTPTS,afade=t=in:d=0.6,afade=t=out:st=16:d=2"))
+        );
+
+        fs::write(dir.path().join("preview.ogg"), b"").unwrap();
+        let dedicated = PreviewPlayer::build_local_command(dir.path(), None).unwrap();
+        let d_args: Vec<_> = dedicated
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(d_args.windows(2).any(|w| w == ["-i", "preview.ogg"]));
+        assert!(
+            d_args
+                .iter()
+                .any(|a| a.contains("asetpts=PTS-STARTPTS,afade="))
+        );
+
+        let remote = PreviewPlayer::build_remote_command("http://127.0.0.1:8787/s.ogg", None);
+        let r_args: Vec<_> = remote
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            r_args
+                .iter()
+                .any(|a| a.contains("asetpts=PTS-STARTPTS,afade="))
+        );
     }
 }

@@ -797,9 +797,9 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut profile_name = crate::settings::active_profile();
     let mut preview_enabled = crate::settings::preview_audio_enabled().unwrap_or(true);
     let mut preview = PreviewPlayer::default();
-    let mut preview_target: Option<usize> = None;
+    let mut preview_target: Option<String> = None;
     let mut preview_since = Instant::now();
-    let mut preview_active_for: Option<usize> = None;
+    let mut preview_active_for: Option<String> = None;
     let mut queue: Vec<String> = Vec::new();
     let mut sort = SortMode::default();
     let mut rng_counter: u64 = 1;
@@ -874,16 +874,18 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 .get(cursor)
                 .copied()
                 .filter(|&i| songs[i].issue.is_none())
+                .map(|i| (i, songs[i].fav_key()))
         } else {
             None
         };
-        if wanted_preview != preview_target {
+        let wanted_key = wanted_preview.as_ref().map(|(_, k)| k.clone());
+        if wanted_key != preview_target {
             preview.stop();
-            preview_target = wanted_preview;
+            preview_target = wanted_key;
             preview_since = Instant::now();
             preview_active_for = None;
-        } else if let Some(idx) = wanted_preview
-            && preview_active_for != Some(idx)
+        } else if let Some((idx, key)) = wanted_preview
+            && preview_active_for.as_deref() != Some(key.as_str())
             && preview_since.elapsed() >= Duration::from_millis(450)
         {
             match &songs[idx].source {
@@ -894,7 +896,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     preview.start_remote(&entry.audio_url, songs[idx].preview_start_ms);
                 }
             }
-            preview_active_for = Some(idx);
+            preview_active_for = Some(key);
             redraw = true;
         }
         let preview_playing = preview.is_playing();
@@ -1400,8 +1402,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             if let Some(art_wait) = art_cache.next_wait() {
                 wait = Some(wait.map_or(art_wait, |w| w.min(art_wait)));
             }
-            if let Some(idx) = preview_target
-                && preview_active_for != Some(idx)
+            if let Some(key) = &preview_target
+                && preview_active_for.as_deref() != Some(key.as_str())
             {
                 let rem = Duration::from_millis(450).saturating_sub(preview_since.elapsed());
                 wait = Some(wait.map_or(rem, |w| w.min(rem)));

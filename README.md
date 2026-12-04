@@ -44,8 +44,8 @@ Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
 no Rust toolchain required:
 
 ```sh
-# Replace v0.7.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
-VERSION=v0.7.0
+# Replace v0.7.1 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+VERSION=v0.7.1
 TARGET=x86_64-unknown-linux-gnu
 
 curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/fretline-${VERSION}-${TARGET}.tar.gz"

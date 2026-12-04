@@ -955,6 +955,7 @@ enum PauseItem {
     Action(Choice),
     CycleSpeed,
     CycleTheme,
+    ToggleVisualizer,
 }
 
 fn render_pause_card(
@@ -1082,7 +1083,7 @@ fn render_pause_card(
     let legend = if stealth {
         "▓▓▓ sync   ok link   0x1 opt   ┃ hold"
     } else {
-        "▄▄▄ strum   ◀◆▶ hopo   ✦✦✦ tap   ┃ hold"
+        "▄▄▄ strum   ⢠⣤⡄ hopo   ⣀✦⣀ tap   ┃ hold"
     };
     let _ = writeln!(out, "{:pad$}     {dim}{legend}{reset}\x1b[K", "");
     let _ = write!(
@@ -1099,7 +1100,8 @@ fn pause_menu(
     drill_speed: &mut u8,
     theme: &mut Theme,
 ) -> Result<Choice, String> {
-    let build_items = |t: Theme, spd: u8| -> Vec<(String, PauseItem)> {
+    let mut visualizer = crate::settings::visualizer_enabled().unwrap_or(true);
+    let build_items = |t: Theme, spd: u8, vis: bool| -> Vec<(String, PauseItem)> {
         let mut items = vec![("Resume".into(), PauseItem::Action(Choice::Resume))];
         if view.drill {
             items.push(("Retry riff".into(), PauseItem::Action(Choice::Retry)));
@@ -1137,6 +1139,10 @@ fn pause_menu(
         }
         items.push((format!("Theme: {}  [V]", t.name()), PauseItem::CycleTheme));
         items.push((
+            format!("Audio visualizer: {}  [E]", if vis { "ON" } else { "OFF" }),
+            PauseItem::ToggleVisualizer,
+        ));
+        items.push((
             if view.library {
                 "Back to library".into()
             } else {
@@ -1148,7 +1154,7 @@ fn pause_menu(
     };
 
     let color = crate::color_enabled();
-    let mut items = build_items(*theme, *drill_speed);
+    let mut items = build_items(*theme, *drill_speed, visualizer);
     let mut idx = 0;
     let mut redraw = true;
     loop {
@@ -1189,23 +1195,33 @@ fn pause_menu(
                 KeyCode::Down => idx = (idx + 1) % items.len(),
                 KeyCode::Char('s' | 'S') => {
                     *drill_speed = next_practice_speed(*drill_speed);
-                    items = build_items(*theme, *drill_speed);
+                    items = build_items(*theme, *drill_speed, visualizer);
                 }
                 KeyCode::Char('v' | 'V') => {
                     *theme = theme.next();
                     let _ = crate::settings::save_theme(*theme);
-                    items = build_items(*theme, *drill_speed);
+                    items = build_items(*theme, *drill_speed, visualizer);
+                }
+                KeyCode::Char('e' | 'E') => {
+                    visualizer = !visualizer;
+                    let _ = crate::settings::save_visualizer(visualizer);
+                    items = build_items(*theme, *drill_speed, visualizer);
                 }
                 KeyCode::Enter => match items[idx].1 {
                     PauseItem::Action(chosen) => return Ok(chosen),
                     PauseItem::CycleSpeed => {
                         *drill_speed = next_practice_speed(*drill_speed);
-                        items = build_items(*theme, *drill_speed);
+                        items = build_items(*theme, *drill_speed, visualizer);
                     }
                     PauseItem::CycleTheme => {
                         *theme = theme.next();
                         let _ = crate::settings::save_theme(*theme);
-                        items = build_items(*theme, *drill_speed);
+                        items = build_items(*theme, *drill_speed, visualizer);
+                    }
+                    PauseItem::ToggleVisualizer => {
+                        visualizer = !visualizer;
+                        let _ = crate::settings::save_visualizer(visualizer);
+                        items = build_items(*theme, *drill_speed, visualizer);
                     }
                 },
                 KeyCode::Esc | KeyCode::Char('p' | 'P') => {

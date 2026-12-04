@@ -304,6 +304,13 @@ fn save_preview_audio(enabled: bool) -> Result<(), String> {
 }
 
 pub fn visualizer_enabled() -> Result<bool, String> {
+    if let Ok(raw) = std::env::var("FRETLINE_VISUALIZER") {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => Ok(true),
+            "0" | "false" | "off" | "no" => Ok(false),
+            _ => Err("FRETLINE_VISUALIZER must be 0 or 1".into()),
+        };
+    }
     let Some(root) = crate::config_dir() else {
         return Ok(true);
     };
@@ -317,7 +324,7 @@ pub fn visualizer_enabled() -> Result<bool, String> {
     }
 }
 
-fn save_visualizer(enabled: bool) -> Result<(), String> {
+pub fn save_visualizer(enabled: bool) -> Result<(), String> {
     let root = crate::config_dir().ok_or("No config directory")?;
     crate::atomic_write(
         &root.join("audio_visualizer"),

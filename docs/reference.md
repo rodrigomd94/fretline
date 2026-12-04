@@ -168,6 +168,7 @@ cancels without saving. Recalibrate after switching audio devices.
 | `FRETLINE_FPS=30` | Set the redraw target. Range: 15–120; default: 60. You can also save a refresh rate in Settings. |
 | `FRETLINE_THEME=synthwave` | Select a color theme (`default`, `crt`, `amber`, `synthwave`, or `stealth`). Also selectable in **Settings → Theme** or via `--theme`. |
 | `FRETLINE_ATTACH_ADDR=127.0.0.1:9876` | Also accept TCP P2 display connections on the couch host (for SSH port forwarding or trusted LAN). |
+| `FRETLINE_VISUALIZER=0` | Override the saved right-side highway audio EQ visualizer (`0`/`1`; also toggleable in **Settings** or with **`E`** in the pause menu). |
 | `FRETLINE_NO_STEM_MUTE=1` | Keep your instrument stem audible on misses instead of muting it during local multi-stem playback. |
 | `FRETLINE_AUDIO=ffplay` | Force the legacy single-process `ffplay` backend instead of the native low-latency stem mixer. |
 | `NO_COLOR=1` | Turn off lane colors and album art while keeping note symbols and text cues (empty `NO_COLOR=""` keeps colors enabled). |
@@ -183,7 +184,8 @@ cancels without saving. Recalibrate after switching audio devices.
 - **Live 8-band Audio EQ visualizer:** When using the native stem mixer on 80+
   column terminals, a vertically centered 8-band Goertzel spectrum meter pulses
   in real time on the right side of the highway (toggleable in **Settings →
-  Highway audio visualizer**, automatically hidden in Stealth theme).
+  Highway audio visualizer**, mid-song via **`E`** in the pause menu, or via
+  `FRETLINE_VISUALIZER=0/1`; automatically hidden in Stealth theme).
 - **Asciinema `.cast` replays:** Pass `--record run.cast` to `play` or `preview`
   to record an asciinema v2 replay you can play back with `asciinema play run.cast`.
 - **Half-block album art:** If a local song folder contains `album.png`,
