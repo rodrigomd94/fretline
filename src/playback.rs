@@ -13,7 +13,11 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
 
-use crate::audio::SongAudio;
+use crate::{
+    Instrument,
+    audio::SongAudio,
+    mixer::{LiveMixer, MixerControl},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClockAnchor {
@@ -43,13 +47,13 @@ pub struct AudioClock {
 }
 
 impl AudioClock {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new((Mutex::new(ClockState::default()), Condvar::new())),
         }
     }
 
-    fn update(&self, anchor: ClockAnchor) {
+    pub(crate) fn update(&self, anchor: ClockAnchor) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut state) = lock.lock() {
             state.latest = Some(anchor);
@@ -57,7 +61,7 @@ impl AudioClock {
         }
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut state) = lock.lock() {
             state.closed = true;
@@ -185,41 +189,64 @@ pub enum PlaybackTick<'a, 'out> {
         out: &'a mut BufWriter<io::StdoutLock<'out>>,
         clock: ClockAnchor,
         now: f64,
+        mixer: &'a MixerControl,
     },
 }
 
-/// Own the single `ffplay` process, audio clock, and frame cadence for any layout.
-/// Calls `on_tick(PlaybackTick::Waiting)` every ~20 ms while waiting for audio startup
-/// or network recovery so Ctrl+C / Esc remain responsive even with `ISIG` disabled.
+enum Backend {
+    Native(LiveMixer),
+    Ffplay {
+        child: std::process::Child,
+        reader: JoinHandle<io::Result<String>>,
+    },
+}
+
+/// Own audio playback (native low-latency stem mixer for local gameplay, with transparent
+/// `ffplay` fallback for remote streams / preview / headless runs), audio clock, and frame cadence.
 pub fn playback(
     audio: &SongAudio,
+    players: &[Instrument],
     start: f64,
     end: Option<f64>,
     mut on_tick: impl FnMut(PlaybackTick<'_, '_>) -> io::Result<Option<Stop>>,
 ) -> Result<Stop, String> {
     let fps = crate::settings::fps()?;
     let period = Duration::from_secs_f64(1. / f64::from(fps));
-    let mut command = Command::new("ffplay");
-    command.args([
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-stats",
-        "-nodisp",
-        "-vn",
-        "-sn",
-        "-autoexit",
-        "-sync",
-        "audio",
-    ]);
-    let offset = audio.input(&mut command, start, end);
-    let mut child = command
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("can't start ffplay (install FFmpeg with ffplay): {e}"))?;
-    let (clock, reader) = clock_reader(child.stderr.take().unwrap(), offset);
+    let (backend, clock, control) = if !players.is_empty()
+        && let Some(plan) = audio.stem_plan(players)
+        && let Some(live) = LiveMixer::try_start(audio, &plan, start, end)
+    {
+        let clock = live.clock.clone();
+        let control = live.control.clone();
+        (Backend::Native(live), clock, control)
+    } else {
+        let mut command = Command::new("ffplay");
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-stats",
+            "-nodisp",
+            "-vn",
+            "-sn",
+            "-autoexit",
+            "-sync",
+            "audio",
+        ]);
+        let offset = audio.input(&mut command, start, end);
+        let mut child = command
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("can't start ffplay (install FFmpeg with ffplay): {e}"))?;
+        let (clock, reader) = clock_reader(child.stderr.take().unwrap(), offset);
+        (
+            Backend::Ffplay { child, reader },
+            clock,
+            MixerControl::noop(),
+        )
+    };
     let _cursor = CursorHide::new();
     let mut drew = false;
     let mut stop = None;
@@ -273,6 +300,7 @@ pub fn playback(
                 out: &mut out,
                 clock: current,
                 now,
+                mixer: &control,
             })?;
             if stop.is_some() {
                 return Ok(());
@@ -284,24 +312,40 @@ pub fn playback(
             }
         }
     })();
-    if display.is_err() || stop.is_some() {
-        let _ = child.kill();
+    match backend {
+        Backend::Native(live) => {
+            let mixer_res = live.shutdown();
+            display.map_err(|e| e.to_string())?;
+            if let Some(stop) = stop {
+                return Ok(stop);
+            }
+            mixer_res?;
+            if !drew {
+                return Err("audio mixer ended without usable playback".into());
+            }
+            Ok(Stop::Finished)
+        }
+        Backend::Ffplay { mut child, reader } => {
+            if display.is_err() || stop.is_some() {
+                let _ = child.kill();
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let diagnostic = reader
+                .join()
+                .map_err(|_| "audio-clock reader stopped")?
+                .map_err(|e| e.to_string())?;
+            display.map_err(|e| e.to_string())?;
+            if let Some(stop) = stop {
+                return Ok(stop);
+            }
+            if !status.success() || !drew {
+                return Err(format!(
+                    "ffplay ended without usable playback ({status}): {diagnostic}"
+                ));
+            }
+            Ok(Stop::Finished)
+        }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let diagnostic = reader
-        .join()
-        .map_err(|_| "audio-clock reader stopped")?
-        .map_err(|e| e.to_string())?;
-    display.map_err(|e| e.to_string())?;
-    if let Some(stop) = stop {
-        return Ok(stop);
-    }
-    if !status.success() || !drew {
-        return Err(format!(
-            "ffplay ended without usable playback ({status}): {diagnostic}"
-        ));
-    }
-    Ok(Stop::Finished)
 }
 
 #[cfg(test)]

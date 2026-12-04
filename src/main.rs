@@ -8,6 +8,7 @@ mod game;
 mod guitar;
 mod input;
 mod instrument;
+mod mixer;
 mod playback;
 mod record;
 mod remote;

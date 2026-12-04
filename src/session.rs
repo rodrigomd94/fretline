@@ -170,6 +170,7 @@ pub fn run(
                 &audio,
                 &tempo,
                 &notes,
+                choice.part,
                 &heading,
                 guitar.as_mut(),
                 riff,
@@ -298,6 +299,7 @@ fn full_session(
             audio,
             tempo,
             notes,
+            choice.part,
             &heading,
             Some(guitar),
             None,
@@ -326,6 +328,7 @@ fn full_session(
 
 struct Segment<'a> {
     notes: &'a [Note],
+    part: crate::Instrument,
     heading: &'a str,
     song_title: &'a str,
     start: f64,
@@ -338,6 +341,7 @@ fn play_pass(
     audio: &SongAudio,
     tempo: &TempoMap,
     notes: &[Note],
+    part: crate::Instrument,
     heading: &str,
     mut guitar: Option<&mut Inputs>,
     riff: Option<Riff>,
@@ -369,6 +373,7 @@ fn play_pass(
                 audio,
                 Segment {
                     notes: &d.notes,
+                    part,
                     heading: &label,
                     song_title,
                     start: d.at,
@@ -384,6 +389,7 @@ fn play_pass(
                 audio,
                 Segment {
                     notes,
+                    part,
                     heading,
                     song_title,
                     start: song_at,
@@ -958,6 +964,7 @@ fn segment(
 ) -> Result<Stop, String> {
     let Segment {
         notes,
+        part,
         heading,
         song_title,
         start,
@@ -972,7 +979,14 @@ fn segment(
     let mut title_buf = String::with_capacity(96);
     let mut fallback_size = crossterm::terminal::size().unwrap_or_default();
     let mut size_ticks = 0u32;
-    let stop = playback(audio, start, end, |tick| match tick {
+    let mut last_miss = game.miss_events();
+    let mut last_wrong_strum = game.wrong_strum_events();
+    let active_players = if guitar.is_some() {
+        std::slice::from_ref(&part)
+    } else {
+        &[]
+    };
+    let stop = playback(audio, active_players, start, end, |tick| match tick {
         PlaybackTick::Waiting => {
             if let Some(guitar) = &mut guitar {
                 let batch = guitar.events(false, |_, _, _, _| {})?;
@@ -985,7 +999,12 @@ fn segment(
             }
             Ok(None)
         }
-        PlaybackTick::Frame { out, clock, now } => {
+        PlaybackTick::Frame {
+            out,
+            clock,
+            now,
+            mixer,
+        } => {
             if let Some(guitar) = &mut guitar {
                 let batch = guitar.events(false, |when, _, held, strum| {
                     let at = clock.song_time_at(when);
@@ -1001,6 +1020,18 @@ fn segment(
                 if batch.power_pressed {
                     game.activate(now);
                 }
+                mixer.set_muted(0, game.stem_muted);
+                let misses_now = game.miss_events();
+                let wrong_now = game.wrong_strum_events();
+                if mixer.has_isolated_stem(0) {
+                    if wrong_now > last_wrong_strum {
+                        mixer.trigger_clunk();
+                    }
+                } else if misses_now > last_miss {
+                    mixer.trigger_clunk();
+                }
+                last_miss = misses_now;
+                last_wrong_strum = wrong_now;
                 if game.failed() {
                     return Ok(Some(Stop::Failed));
                 }

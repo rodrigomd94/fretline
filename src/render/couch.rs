@@ -116,8 +116,11 @@ fn run(
     let mut start = 0.;
     let mut layout = None;
     let mut scratch = BoardBuf::default();
+    let player_parts = [choices[0].part, choices[1].part];
+    let mut last_misses = [0u64; 2];
+    let mut last_wrong = [0u64; 2];
     loop {
-        let stop = playback(&audio, start, None, |tick| match tick {
+        let stop = playback(&audio, &player_parts, start, None, |tick| match tick {
             PlaybackTick::Waiting => {
                 for input in &mut *devices {
                     let batch = input.events(false, |_, _, _, _| {})?;
@@ -130,13 +133,30 @@ fn run(
                 }
                 Ok(None)
             }
-            PlaybackTick::Frame { out, clock, now } => {
+            PlaybackTick::Frame {
+                out,
+                clock,
+                now,
+                mixer,
+            } => {
                 let mut pause = false;
-                for (p, input) in players.iter_mut().zip(&mut *devices) {
+                for (idx, (p, input)) in players.iter_mut().zip(&mut *devices).enumerate() {
                     pause |= p.step(input, clock, now, start)?;
                     if input.quit {
                         return Ok(Some(Stop::Quit));
                     }
+                    mixer.set_muted(idx, p.game.stem_muted);
+                    let m = p.game.miss_events();
+                    let w = p.game.wrong_strum_events();
+                    if mixer.has_isolated_stem(idx) {
+                        if w > last_wrong[idx] {
+                            mixer.trigger_clunk();
+                        }
+                    } else if m > last_misses[idx] {
+                        mixer.trigger_clunk();
+                    }
+                    last_misses[idx] = m;
+                    last_wrong[idx] = w;
                 }
                 let size = devices[0].terminal_size();
                 if !fits(size) || pause {

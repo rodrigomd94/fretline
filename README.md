@@ -13,6 +13,7 @@ on Easy, as long as the song includes both tracks.
 
 - **Smooth terminal highway:** Sub-row half-block scrolling (`▀`/`▄`) with YARG-inspired Braille hit flame plumes, white-hot `ON TIME` impacts, live sustain fire collars, 5-lane open-note shockwaves, and contrasting miss recoil.
 - **Responsive HUD:** Centered early/late millisecond timing gauge, 80-step eighth-block Rock meter, multiplier tier-up/milestone/break effects, and themed Pause & Song Results cards with star ratings, grades, and Full Combo badges.
+- **Per-instrument stem muting:** Native low-latency PipeWire/PulseAudio & ALSA stem mixer smoothly mutes your instrument track (`guitar`, `bass`, or `rhythm`) on misses and restores it on hits (independently per player in co-op), with subtle muted-string miss SFX on bad strums and single-stem songs.
 - **5 built-in themes:** `Default`, `CRT Green`, `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` — cycle anytime with **V** in the library or pause menu, or via `--theme`.
 - **Couch co-op & multi-monitor:** Split-screen two-player on one terminal, or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2`.
 - **Terminal-native extras:** Half-block album art in the library, asciinema v2 `.cast` replay recording (`--record`), ASCII tablature export (`fretline tab`), machine-readable `--json` output, and low-CPU Raspberry Pi support.
@@ -41,8 +42,8 @@ Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
 no Rust toolchain required:
 
 ```sh
-# Replace v0.3.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
-VERSION=v0.3.0
+# Replace v0.4.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+VERSION=v0.4.0
 TARGET=x86_64-unknown-linux-gnu
 
 curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/fretline-${VERSION}-${TARGET}.tar.gz"

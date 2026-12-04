@@ -137,6 +137,8 @@ cancels without saving. Recalibrate after switching audio devices.
 | `FRETLINE_FPS=30` | Set the redraw target. Range: 15–120; default: 60. You can also save a refresh rate in Settings. |
 | `FRETLINE_THEME=synthwave` | Select a color theme (`default`, `crt`, `amber`, `synthwave`, or `stealth`). Also selectable in **Settings → Theme** or via `--theme`. |
 | `FRETLINE_ATTACH_ADDR=127.0.0.1:9876` | Also accept TCP P2 display connections on the couch host (for SSH port forwarding or trusted LAN). |
+| `FRETLINE_NO_STEM_MUTE=1` | Keep your instrument stem audible on misses instead of muting it during local multi-stem playback. |
+| `FRETLINE_AUDIO=ffplay` | Force the legacy single-process `ffplay` backend instead of the native low-latency stem mixer. |
 | `NO_COLOR=1` | Turn off lane colors and album art while keeping note symbols and text cues (empty `NO_COLOR=""` keeps colors enabled). |
 
 ### Terminal-native extras

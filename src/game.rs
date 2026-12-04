@@ -175,6 +175,9 @@ pub struct Game {
     held: FretMask,
     last_expired: Option<usize>,
     pub strums: StrumStats,
+    pub stem_muted: bool,
+    miss_events: u64,
+    wrong_strum_events: u64,
 }
 
 pub struct RockMeter {
@@ -420,7 +423,15 @@ impl Game {
         })
     }
 
-    /// Age in ms of a recent mistake (0..100 ms) for subtle highway recoil, red rail tint, and hit-line trough.
+    pub const fn miss_events(&self) -> u64 {
+        self.miss_events
+    }
+
+    pub const fn wrong_strum_events(&self) -> u64 {
+        self.wrong_strum_events
+    }
+
+    /// Brief age in ms of a recent mistake (0..100 ms) for subtle highway recoil, red rail tint, and hit-line trough.
     pub fn miss_age_ms(&self, now: f64) -> Option<u16> {
         let p = self.last?;
         if matches!(p.judgment, Judgment::Hit(_)) {
@@ -482,6 +493,8 @@ impl Game {
                 });
             }
             self.streak = 0;
+            self.stem_muted = true;
+            self.miss_events += 1;
             self.rock.miss_at(n.at + WINDOW);
             self.signal(n.at + WINDOW, n.mask, Judgment::Miss);
             if self.failed() {
@@ -489,6 +502,10 @@ impl Game {
             }
         }
         self.advance_holds(now);
+        // Restore stem audio once all charted notes and active sustains finish (song outro).
+        if self.next >= notes.len() && self.active.is_empty() {
+            self.stem_muted = false;
+        }
     }
 
     // Resuming after a menu may release a sustain, but isn't a playable attack.
@@ -509,6 +526,7 @@ impl Game {
             keep
         });
         if !dropped.is_empty() {
+            self.stem_muted = true;
             self.signal(now, dropped, Judgment::Dropped);
         }
     }
@@ -531,6 +549,7 @@ impl Game {
             self.last_expired = None;
             self.next += 1;
             self.hits += 1;
+            self.stem_muted = false;
             self.rock.hit_at(now);
             self.streak += 1;
             self.best_combo = self.best_combo.max(self.streak);
@@ -618,6 +637,9 @@ impl Game {
             });
         }
         self.streak = 0;
+        self.stem_muted = true;
+        self.miss_events += 1;
+        self.wrong_strum_events += 1;
     }
 }
 
@@ -913,5 +935,47 @@ mod tests {
         g.input(&notes, 0., fm(1), true);
         g.advance(&notes, f64::INFINITY);
         assert_eq!((g.score, g.completed), (125, 1));
+    }
+
+    #[test]
+    fn stem_muting_tracks_misses_dropped_holds_hits_and_outro() {
+        let mut hold = Note {
+            at: 2.0,
+            mask: fm(2),
+            ..Default::default()
+        };
+        hold.set_end(1, 3.0);
+        let notes = [
+            Note {
+                at: 1.0,
+                mask: fm(1),
+                ..Default::default()
+            },
+            hold,
+            Note {
+                at: 4.0,
+                mask: fm(4),
+                ..Default::default()
+            },
+        ];
+        let mut g = Game::default();
+        assert!(!g.stem_muted);
+        // Miss note 0 -> stem mutes immediately.
+        g.advance(&notes, 1.15);
+        assert!(g.stem_muted);
+        assert_eq!(g.miss_events(), 1);
+        // Hitting note 1 restores stem audio.
+        g.input(&notes, 2.0, fm(2), true);
+        assert!(!g.stem_muted);
+        // Dropping the held sustain mutes the tail.
+        g.input(&notes, 2.3, fm(0), false);
+        assert!(g.stem_muted);
+        // Overstrum keeps muted and increments wrong_strum_events.
+        g.input(&notes, 3.5, fm(1), true);
+        assert!(g.stem_muted);
+        assert_eq!(g.wrong_strum_events(), 1);
+        // Missing final note and advancing into outro restores stem audio.
+        g.advance(&notes, 4.15);
+        assert!(!g.stem_muted);
     }
 }

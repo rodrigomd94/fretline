@@ -1,3 +1,4 @@
+use crate::Instrument;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -29,8 +30,16 @@ pub fn has_playable_audio<'a>(names: impl IntoIterator<Item = &'a str>) -> bool 
 
 pub struct SongAudio {
     dir: PathBuf,
-    files: Vec<String>,
+    stems: Vec<(&'static str, String)>,
     stream: Option<String>,
+}
+
+/// Local stem partition for real-time per-instrument muting/ducking.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StemPlan {
+    pub backing: Vec<String>,
+    /// Dedicated controllable stems (`file`, and which player indices `0..` control it).
+    pub controllable: Vec<(String, Vec<usize>)>,
 }
 
 impl SongAudio {
@@ -39,7 +48,7 @@ impl SongAudio {
             None => Self::discover(dir),
             Some(url) => Ok(Self {
                 dir: dir.to_owned(),
-                files: Vec::new(),
+                stems: Vec::new(),
                 stream: Some(url.to_owned()),
             }),
         }
@@ -70,9 +79,126 @@ impl SongAudio {
         }
         Ok(Self {
             dir: dir.to_owned(),
-            files: stems.into_values().map(|(_, s)| s).collect(),
+            stems: stems.into_iter().map(|(k, (_, s))| (k, s)).collect(),
             stream: None,
         })
+    }
+
+    /// Partition local stems into a backing mix and per-player controllable instrument stems.
+    /// Returns `None` for remote HTTP streams (single pre-mixed file).
+    pub fn stem_plan(&self, players: &[Instrument]) -> Option<StemPlan> {
+        if self.stream.is_some() || self.stems.is_empty() {
+            return None;
+        }
+        let has_stem = |name: &str| self.stems.iter().any(|(k, _)| *k == name);
+        let mut claimed: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+        for (idx, part) in players.iter().enumerate() {
+            let target = match part {
+                Instrument::Lead => has_stem("guitar").then_some("guitar"),
+                Instrument::Bass => has_stem("bass").then_some("bass"),
+                Instrument::Rhythm => has_stem("rhythm").then_some("rhythm"),
+                Instrument::Coop => {
+                    if has_stem("rhythm") {
+                        Some("rhythm")
+                    } else if has_stem("guitar") {
+                        Some("guitar")
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(stem) = target {
+                claimed.entry(stem).or_default().push(idx);
+            }
+        }
+        // Only isolate controllable stems when at least one non-crowd backing stem remains,
+        // so missing a note never silences the entire song.
+        let has_backing = self
+            .stems
+            .iter()
+            .any(|(k, _)| *k != "crowd" && !claimed.contains_key(k));
+        if !has_backing {
+            claimed.clear();
+        }
+        let mut backing = Vec::new();
+        let mut controllable = Vec::new();
+        for (stem, file) in &self.stems {
+            if let Some(owners) = claimed.remove(stem) {
+                controllable.push((file.clone(), owners));
+            } else {
+                backing.push(file.clone());
+            }
+        }
+        Some(StemPlan {
+            backing,
+            controllable,
+        })
+    }
+
+    /// Build an `ffmpeg` command decoding a local group of stems into 48 kHz stereo `s16le` PCM on stdout.
+    pub fn decode_pcm_command(&self, files: &[String], start: f64, end: Option<f64>) -> Command {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.current_dir(&self.dir).args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-threads",
+            "1",
+        ]);
+        if files.len() == 1 {
+            if start > 0. {
+                cmd.args(["-ss", &format!("{start:.6}")]);
+            }
+            if let Some(end) = end {
+                cmd.args(["-t", &format!("{:.6}", (end - start).max(0.0))]);
+            }
+            cmd.args(["-i", &files[0]]);
+        } else {
+            cmd.args(["-filter_threads", "1"]);
+            let graph = Self::lavfi_graph(files, start, end);
+            cmd.args(["-f", "lavfi", "-i", &graph]);
+        }
+        cmd.args([
+            "-vn", "-sn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+        ]);
+        cmd
+    }
+
+    fn lavfi_graph(files: &[String], start: f64, end: Option<f64>) -> String {
+        let mut graph = String::with_capacity(files.len() * 96 + 64);
+        // Seek demuxers close to `start` so resuming or looping late in a song
+        // doesn't decode and discard minutes of every stem on low-power CPUs.
+        let seek_point = (start > 1.0).then_some((start - 0.5).max(0.0));
+        for (i, file) in files.iter().enumerate() {
+            let _ = write!(graph, "amovie={file}:dec_threads=1");
+            if let Some(sp) = seek_point {
+                let _ = write!(graph, ":seek_point={sp:.3}");
+            }
+            let _ = write!(
+                graph,
+                ",aresample=48000,aformat=channel_layouts=stereo[s{i}];"
+            );
+        }
+        for i in 0..files.len() {
+            let _ = write!(graph, "[s{i}]");
+        }
+        // Keep authored relative stem levels, without gain changes when a short stem ends.
+        let _ = write!(
+            graph,
+            "amix=inputs={}:duration=longest:normalize=0",
+            files.len()
+        );
+        if start > 0. || end.is_some() {
+            let _ = write!(graph, ",atrim=start={start}");
+            if let Some(end) = end {
+                let _ = write!(graph, ":end={end}");
+            }
+            graph.push_str(",asetpts=PTS-STARTPTS");
+        }
+        graph
     }
 
     // Return the offset from the player clock to absolute chart time. Native
@@ -99,7 +225,7 @@ impl SongAudio {
         } else {
             cmd.args(["-protocol_whitelist", "file"]);
         }
-        if self.stream.is_some() || self.files.len() == 1 {
+        if self.stream.is_some() || self.stems.len() == 1 {
             cmd.args(["-threads", "1"]);
             if start > 0. {
                 cmd.args(["-ss", &start.to_string()]);
@@ -108,40 +234,12 @@ impl SongAudio {
                 cmd.args(["-t", &(end - start).to_string()]);
             }
             cmd.arg("-i")
-                .arg(self.stream.as_deref().unwrap_or_else(|| &self.files[0]));
+                .arg(self.stream.as_deref().unwrap_or_else(|| &self.stems[0].1));
             return 0.;
         }
         cmd.args(["-filter_threads", "1"]);
-        let mut graph = String::with_capacity(self.files.len() * 96 + 64);
-        // Seek demuxers close to `start` so resuming or looping late in a song
-        // doesn't decode and discard minutes of every stem on low-power CPUs.
-        let seek_point = (start > 1.0).then_some((start - 0.5).max(0.0));
-        for (i, file) in self.files.iter().enumerate() {
-            let _ = write!(graph, "amovie={file}:dec_threads=1");
-            if let Some(sp) = seek_point {
-                let _ = write!(graph, ":seek_point={sp:.3}");
-            }
-            let _ = write!(
-                graph,
-                ",aresample=48000,aformat=channel_layouts=stereo[s{i}];"
-            );
-        }
-        for i in 0..self.files.len() {
-            let _ = write!(graph, "[s{i}]");
-        }
-        // Keep authored relative stem levels, without gain changes when a short stem ends.
-        let _ = write!(
-            graph,
-            "amix=inputs={}:duration=longest:normalize=0",
-            self.files.len()
-        );
-        if start > 0. || end.is_some() {
-            let _ = write!(graph, ",atrim=start={start}");
-            if let Some(end) = end {
-                let _ = write!(graph, ":end={end}");
-            }
-            graph.push_str(",asetpts=PTS-STARTPTS");
-        }
+        let files: Vec<String> = self.stems.iter().map(|(_, f)| f.clone()).collect();
+        let graph = Self::lavfi_graph(&files, start, end);
         cmd.args(["-f", "lavfi", "-i", &graph]);
         start
     }
@@ -162,9 +260,23 @@ mod tests {
         fs::write(dir.path().join("song.opus"), b"").unwrap();
         fs::write(dir.path().join("GUITAR.ogg"), b"").unwrap();
         let audio = SongAudio::discover(dir.path()).unwrap();
-        assert_eq!(audio.files, vec!["crowd.ogg", "GUITAR.ogg", "song.opus"]);
+        let files: Vec<&str> = audio.stems.iter().map(|(_, f)| f.as_str()).collect();
+        assert_eq!(files, vec!["crowd.ogg", "GUITAR.ogg", "song.opus"]);
         assert!(has_playable_audio(["crowd.ogg", "Song.MP3"]));
         assert!(!has_playable_audio(["crowd.ogg", "preview.ogg"]));
+
+        // Stem plan isolates lead guitar while keeping song + crowd in backing.
+        let plan = audio.stem_plan(&[Instrument::Lead]).unwrap();
+        assert_eq!(plan.backing, vec!["crowd.ogg", "song.opus"]);
+        assert_eq!(plan.controllable, vec![("GUITAR.ogg".into(), vec![0])]);
+
+        // Single-stem song keeps audio in backing so misses never silence the entire track.
+        let single = tempfile::tempdir().unwrap();
+        fs::write(single.path().join("guitar.ogg"), b"").unwrap();
+        let only_guitar = SongAudio::discover(single.path()).unwrap();
+        let plan = only_guitar.stem_plan(&[Instrument::Lead]).unwrap();
+        assert_eq!(plan.backing, vec!["guitar.ogg"]);
+        assert!(plan.controllable.is_empty());
     }
 
     #[test]
