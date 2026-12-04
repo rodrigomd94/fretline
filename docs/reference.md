@@ -10,27 +10,39 @@ New here? [Install Fretline and play your first song](../README.md#play-your-fir
 | `fretline server [url\|off]` | Show, set, or disable the default song server URL. |
 | `fretline inspect [--json] "/path/to/song"` | List charted parts, difficulties, note counts, and audio files without changing the song (`--json` outputs structured JSON). |
 | `fretline tab "/path/to/song" [part] [diff] [START END]` | Export a chart (or time range in seconds) as horizontal ASCII five-fret tablature. |
-| `fretline preview "/path/to/song"` | Play the audio and watch the highway without scoring. Accepts `--theme` and `--record FILE.cast`. |
-| `fretline play "/path/to/song" bass medium` | Play a specific track. Accepts `--loop`, `--theme`, `--record FILE.cast`, and `--json`. |
+| `fretline preview "/path/to/song"` | Play the audio and watch the highway without scoring. Accepts `--loop`, `--speed 50..100`, `--theme`, and `--record FILE.cast`. |
+| `fretline play "/path/to/song" bass medium` | Play a specific track. Accepts `--loop`, `--speed 50..100`, `--theme`, `--record FILE.cast`, and `--json`. |
 | `fretline calibrate` | Measure and save your timing offset. |
-| `fretline attach --player 2 [--addr HOST:PORT]` | Display P2 from a running couch session locally or over SSH/LAN TCP. Input stays on the host. |
+| `fretline attach --player 2 [--play] [--addr HOST:PORT]` | Display P2 from a running couch session locally or over SSH/LAN TCP. Display-only by default; pass `--play` to send keyboard/guitar input back to the host. |
 | `fretline --help` / `--version` | Show CLI usage and environment variables, or print the installed version (`-h`, `-V`). |
 
 Direct `play` and `preview` accept `lead`, `bass`, `rhythm`, or `coop`.
 Preview defaults to lead if available, otherwise the first available part in
 that order, at its hardest difficulty. A part changes the notes, not the mix.
 
-To practice seconds 20–30 on Hard three times:
+To practice seconds 20–30 on Hard three times at 75% speed:
 
 ```sh
-fretline play "/path/to/song" lead hard --loop 20 30 3
+fretline play "/path/to/song" lead hard --loop 20 30 3 --speed 75
 ```
 
-Loops run at normal speed. Each pass restarts the audio and scores the excerpt
-separately. You can also pause a solo song and select **Practice the last 10
-seconds**. After three passes (or when resuming from pause), a brief 3-2-1
+Loops support pitch-preserving slow-down (`50%`–`100%`) while keeping the audio
+and note highway locked in sync. Each pass restarts the audio and scores the
+excerpt separately. You can also pause a solo song to cycle **Practice speed**
+(`100% / 85% / 75% / 50%`), select **Practice the last 10 seconds**, or open
+**Practice a section…** (populated from `.chart` `[Events]` or MIDI section
+markers). After three passes (or when resuming from pause), a brief 3-2-1
 countdown plays before the song resumes at the original position with its
-original score. Using practice makes that run ineligible for a personal best.
+original score. Using practice or slow-down makes that run ineligible for a
+personal best.
+
+### Library shortcuts
+
+In `fretline browse`, press `/` to search, `F2` for Settings (including
+multi-folder local libraries + remote song server), `F3` to cycle filters
+(`All` / `Playable` / `Favorites`), `F5` to jump to a random playable song,
+`F6` to toggle a favorite (`★`), and `F7` to cycle sort order
+(`Artist` / `Title` / `Favorites` / `Best Score`).
 
 ## Controllers
 
@@ -85,8 +97,9 @@ and rejected strums are counted separately.
   25 base points per quarter-note beat per held lane at the current multiplier.
   Misses and rejected strums reset your combo, not your score.
 - **Star power (Standard only):** hit every head in a blue star phrase to fill
-  25% of the meter. Moving a mapped whammy bar during a held phrase sustain can
-  earn extra energy; it doesn't bend the audio pitch. Activate at 50% or above
+  25% of the meter. Moving a mapped whammy bar during a held sustain applies a
+  live pitch-wobble DSP bend to your instrument stem in the native mixer, and
+  charges extra star power energy on held star sustains. Activate at 50% or above
   to double the multiplier (up to 8×). A full meter lasts 16 seconds of song time.
 - **Accuracy:** earn up to 1,000 points per note head based on timing. A chord
   counts once; there are no multipliers or sustain bonuses. Select the mode in
@@ -154,10 +167,13 @@ cancels without saving. Recalibrate after switching audio devices.
 - **Half-block album art:** If a local song folder contains `album.png`,
   `album.jpg`, or `album.webp` and `ffmpeg` is installed, the library detail
   panel renders a crisp truecolor thumbnail lazily in the background.
-- **SSH / LAN P2 display:** Launch the couch host with
+- **SSH / LAN P2 display & interactive co-op:** Launch the couch host with
   `FRETLINE_ATTACH_ADDR=127.0.0.1:9876 fretline browse`, forward port `9876`
   over SSH (`ssh -L 9876:127.0.0.1:9876 host`), and connect from another
-  machine or phone (Termux) with `fretline attach --player 2 --addr 127.0.0.1:9876`.
+  machine or phone (Termux) with `fretline attach --player 2 --addr 127.0.0.1:9876`
+  (display-only) or add `--play` to send P2's keyboard or guitar input back to
+  the host. If an interactive P2 disconnects mid-song, Fretline releases any held
+  frets and hands P2 back to the host cleanly without resetting scores.
 - **JSON & ASCII tab export:** Pipe `fretline inspect --json` or
   `fretline play --json` into `jq`, or print any riff with `fretline tab`.
 - **Dynamic window title:** Updates the terminal tab/window title via OSC 0

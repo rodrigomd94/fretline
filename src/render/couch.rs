@@ -119,9 +119,15 @@ fn run(
     let player_parts = [choices[0].part, choices[1].part];
     let mut last_misses = [0u64; 2];
     let mut last_wrong = [0u64; 2];
+    let mut was_remote_play = false;
     loop {
-        let stop = playback(&audio, &player_parts, start, None, |tick| match tick {
+        let stop = playback(&audio, &player_parts, start, None, 1.0, |tick| match tick {
             PlaybackTick::Waiting => {
+                if let Some(d) = display.as_deref_mut()
+                    && d.poll_inputs().into_iter().any(|ev| ev.pause)
+                {
+                    return Ok(Some(Stop::Paused(start)));
+                }
                 for input in &mut *devices {
                     let batch = input.events(false, |_, _, _, _| {})?;
                     if input.quit {
@@ -139,13 +145,64 @@ fn run(
                 now,
                 mixer,
             } => {
+                let remote_events = display
+                    .as_deref_mut()
+                    .map_or_else(Vec::new, crate::attach::Host::poll_inputs);
+                let remote_play = display
+                    .as_deref()
+                    .is_some_and(crate::attach::Host::remote_play_active);
+                if was_remote_play && !remote_play {
+                    // Attached P2 disconnected: release held remote frets and hand P2 back cleanly without resetting score.
+                    players[1].game.sync_frets(now, devices[1].held());
+                    mixer.set_whammy(1, 0);
+                }
+                was_remote_play = remote_play;
+
                 let mut pause = false;
+                let mut p2_whammy = devices[1].whammy();
+                let mut p2_held = devices[1].held();
                 for (idx, (p, input)) in players.iter_mut().zip(&mut *devices).enumerate() {
-                    pause |= p.step(input, clock, now, start)?;
-                    if input.quit {
-                        return Ok(Some(Stop::Quit));
-                    }
+                    let active_whammy = if idx == 1 && remote_play {
+                        let batch = input.events(false, |_, _, _, _| {})?;
+                        if input.quit {
+                            return Ok(Some(Stop::Quit));
+                        }
+                        pause |= batch.pause_pressed;
+                        for ev in &remote_events {
+                            if now >= start {
+                                p.game.input(&p.notes, now, ev.held, ev.strum);
+                            }
+                            if ev.power {
+                                p.game.activate(now);
+                            }
+                            pause |= ev.pause;
+                        }
+                        p.game.advance(&p.notes, now);
+                        let rw = display
+                            .as_deref()
+                            .map_or(0, crate::attach::Host::remote_whammy);
+                        p.game.whammy(&p.notes, now, rw);
+                        p2_held = display
+                            .as_deref()
+                            .map_or(FretMask::EMPTY, crate::attach::Host::remote_held);
+                        p2_whammy = (rw > 0).then_some(rw);
+                        rw
+                    } else {
+                        pause |= p.step(input, clock, now, start)?;
+                        if input.quit {
+                            return Ok(Some(Stop::Quit));
+                        }
+                        input.whammy().unwrap_or(0)
+                    };
                     mixer.set_muted(idx, p.game.stem_muted);
+                    mixer.set_whammy(
+                        idx,
+                        if p.game.is_holding_any() {
+                            active_whammy
+                        } else {
+                            0
+                        },
+                    );
                     let m = p.game.miss_events();
                     let w = p.game.wrong_strum_events();
                     if mixer.has_isolated_stem(idx) {
@@ -164,11 +221,15 @@ fn run(
                 }
                 let frame = CouchFrame {
                     players: &players,
-                    controls: devices.each_ref().map(|d| (d.held(), d.whammy())),
+                    controls: [
+                        (devices[0].held(), devices[0].whammy()),
+                        (p2_held, p2_whammy),
+                    ],
                     now,
                     rate,
                     color,
                     theme,
+                    remote_play,
                 };
                 let attached = display.as_mut().is_some_and(|d| {
                     d.tick(|size, bytes| frame.draw(bytes, &mut scratch, size, Some(1)))
@@ -198,9 +259,20 @@ fn run(
                 if !crate::session::countdown_devices(devices, display.as_deref_mut())? {
                     return Ok(None);
                 }
-                for (p, d) in players.iter_mut().zip(&mut *devices) {
+                for (idx, (p, d)) in players.iter_mut().zip(&mut *devices).enumerate() {
                     d.clear_keys();
-                    p.game.sync_frets(at, d.held());
+                    let held = if idx == 1
+                        && display
+                            .as_deref()
+                            .is_some_and(crate::attach::Host::remote_play_active)
+                    {
+                        display
+                            .as_deref()
+                            .map_or(FretMask::EMPTY, crate::attach::Host::remote_held)
+                    } else {
+                        d.held()
+                    };
+                    p.game.sync_frets(at, held);
                 }
                 start = at;
             }
@@ -286,6 +358,7 @@ struct CouchFrame<'a> {
     rate: u8,
     color: bool,
     theme: Theme,
+    remote_play: bool,
 }
 
 impl CouchFrame<'_> {
@@ -303,6 +376,7 @@ impl CouchFrame<'_> {
             rate,
             color,
             theme,
+            remote_play,
         } = *self;
         buf.panel_line.clear();
         let _ = write!(
@@ -404,10 +478,16 @@ impl CouchFrame<'_> {
         write!(
             out,
             "\x1b[{h};1H{}\x1b[K",
-            match only {
-                Some(1) => "P2 display only · Focus the host for keyboard input",
-                Some(_) => "P2 on second monitor · Keep keyboard focus here",
-                None => "Keyboard: A S D F G + Space   ·   No fail",
+            match (only, remote_play) {
+                (Some(1), true) => {
+                    "P2 interactive · A S D F G + Space (or guitar) · Esc: pause · Ctrl+C: detach"
+                }
+                (Some(1), false) => {
+                    "P2 display only · Focus the host for keyboard input (or use --play)"
+                }
+                (Some(_), true) => "P2 playing on attached terminal · Keep P1 focus here",
+                (Some(_), false) => "P2 on second monitor · Keep keyboard focus here",
+                (None, _) => "Keyboard: A S D F G + Space   ·   No fail",
             }
         )?;
         out.flush()
@@ -444,6 +524,7 @@ mod tests {
             rate: 20,
             color: false,
             theme: Theme::Default,
+            remote_play: false,
         };
         frame
             .draw(&mut screen, &mut scratch, MIN_SIZE, None)

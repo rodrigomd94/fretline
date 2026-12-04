@@ -173,10 +173,78 @@ impl TempoMap {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub tick: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SongSection {
+    pub name: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+pub fn parse_section_label(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_matches('"').trim();
+    if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        s = inner.trim();
+    }
+    if let Some(rest) = s.strip_prefix("section ") {
+        s = rest.trim();
+        if let Some(prc) = s.strip_prefix("prc_") {
+            s = prc.trim();
+        }
+    } else if let Some(rest) = s.strip_prefix("section_") {
+        s = rest.trim();
+    } else {
+        s = s.strip_prefix("prc_")?.trim();
+    }
+    let cleaned = crate::clean_text(&s.replace('_', " "));
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut chars = cleaned.chars();
+    let first = chars.next()?;
+    if cleaned.chars().all(|c| !c.is_uppercase()) {
+        let mut titled = first.to_uppercase().to_string();
+        titled.push_str(chars.as_str());
+        Some(titled)
+    } else {
+        Some(cleaned.to_owned())
+    }
+}
+
+pub fn sections_timeline(
+    tempo: &TempoMap,
+    sections: &[Section],
+    song_end: f64,
+) -> Vec<SongSection> {
+    let mut out = Vec::new();
+    for (i, sec) in sections.iter().enumerate() {
+        let start = tempo.time_at_tick(sec.tick).max(0.0);
+        let end = sections
+            .get(i + 1)
+            .map_or(song_end, |next| tempo.time_at_tick(next.tick))
+            .max(start);
+        if end - start >= 0.5 {
+            out.push(SongSection {
+                name: sec.name.clone(),
+                start,
+                end,
+            });
+        }
+    }
+    out
+}
+
 pub struct Chart {
     pub meta: Metadata,
     pub tracks: Parts,
     pub timing: Timing,
+    pub sections: Vec<Section>,
     pub hash: u64,
 }
 
@@ -243,6 +311,7 @@ pub fn parse_chart_text(text: &str) -> Result<Chart, String> {
     let mut bpm_changes = BTreeMap::from([(0_u64, 120_000_u32)]);
     let mut hits = Parts::new();
     let mut phrases = Vec::new();
+    let mut sections: BTreeMap<u64, String> = BTreeMap::new();
 
     for (section, key, value) in fields(text) {
         match section {
@@ -267,6 +336,14 @@ pub fn parse_chart_text(text: &str) -> Result<Chart, String> {
                         .filter(|n| *n > 0)
                         .ok_or("invalid chart tempo")?;
                     bpm_changes.insert(key.parse().map_err(|_| "invalid tempo tick")?, bpm);
+                }
+            }
+            "Events" => {
+                if let Ok(tick) = key.parse::<u64>()
+                    && let Some(rest) = value.strip_prefix('E').map(str::trim)
+                    && let Some(name) = parse_section_label(rest)
+                {
+                    sections.insert(tick, name);
                 }
             }
             _ => {
@@ -331,6 +408,10 @@ pub fn parse_chart_text(text: &str) -> Result<Chart, String> {
                 .map(|(t, bpm)| (t, 60_000.0 / f64::from(bpm)))
                 .collect(),
         },
+        sections: sections
+            .into_iter()
+            .map(|(tick, name)| Section { tick, name })
+            .collect(),
         hash: content_hash(text.as_bytes()),
     })
 }
@@ -600,5 +681,27 @@ mod tests {
         apply_song_ini(dir.path(), &mut chart.meta).unwrap();
         assert_eq!(chart.meta.name.as_deref(), Some("Upper"));
         assert_eq!(chart.tracks[&Instrument::Lead][3].len(), 1);
+    }
+
+    #[test]
+    fn parses_chart_event_sections_into_timed_ranges() {
+        let text = "[Song]\nResolution = 192\n[SyncTrack]\n0 = B 120000\n\
+            [Events]\n0 = E \"section Intro\"\n384 = E \"section prc_chorus_1\"\n768 = E \"section Guitar Solo\"\n\
+            [ExpertSingle]\n0 = N 0 0\n960 = N 1 0\n";
+        let chart = parse_chart_text(text).unwrap();
+        assert_eq!(chart.sections.len(), 3);
+        let (tempo, notes) = timeline(&chart.timing, &chart.tracks[&Instrument::Lead][3]);
+        let sections =
+            sections_timeline(&tempo, &chart.sections, notes.last().unwrap().visible_until);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].name, "Intro");
+        assert_eq!(sections[0].start, 0.0);
+        assert_eq!(sections[0].end, 1.0);
+        assert_eq!(sections[1].name, "Chorus 1");
+        assert_eq!(sections[1].start, 1.0);
+        assert_eq!(sections[1].end, 2.0);
+        assert_eq!(sections[2].name, "Guitar Solo");
+        assert_eq!(sections[2].start, 2.0);
+        assert_eq!(sections[2].end, 2.5);
     }
 }

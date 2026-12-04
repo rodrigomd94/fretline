@@ -12,20 +12,22 @@ use crate::{
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct Song {
     source: Source,
     title: String,
     title_lower: String,
+    song_name_lower: String,
     parts: Vec<(Instrument, Vec<usize>)>,
     hash: Option<u64>,
+    best_score: u64,
     art_path: Option<PathBuf>,
     issue: Option<&'static str>,
 }
@@ -50,6 +52,33 @@ struct SelectedChart {
 impl Song {
     fn is_remote(&self) -> bool {
         matches!(self.source, Source::Remote { .. })
+    }
+
+    fn fav_key(&self) -> String {
+        match self.hash {
+            Some(h) => format!("h:{h:016x}"),
+            None => format!("t:{}", self.title_lower),
+        }
+    }
+
+    fn is_favorite(&self, favs: &BTreeSet<String>) -> bool {
+        favs.contains(&self.fav_key()) || favs.contains(&format!("t:{}", self.title_lower))
+    }
+
+    fn refresh_best_score(&mut self, mode: crate::game::Mode) {
+        let Some(hash) = self.hash else {
+            self.best_score = 0;
+            return;
+        };
+        let mut best = 0u64;
+        for &(part, ref levels) in &self.parts {
+            for &level in levels {
+                if let Some(pb) = crate::results::read_best(hash, Selection { part, level }, mode) {
+                    best = best.max(pb);
+                }
+            }
+        }
+        self.best_score = best;
     }
 
     fn source_label(&self) -> String {
@@ -158,6 +187,7 @@ fn describe(
             .to_string_lossy()
             .into_owned()
     });
+    let song_name_lower = clean_text(&name).to_lowercase();
     let title = clean_text(
         &meta
             .artist
@@ -171,8 +201,10 @@ fn describe(
         },
         title,
         title_lower,
+        song_name_lower,
         parts,
         hash,
+        best_score: 0,
         art_path,
         issue,
     })
@@ -253,15 +285,21 @@ fn scan_sources(roots: Vec<PathBuf>, remote_url: Option<String>, tx: mpsc::SyncS
                 for entry in catalog {
                     let title = clean_text(&entry.title);
                     let title_lower = title.to_lowercase();
+                    let song_name_lower = title
+                        .split_once(" — ")
+                        .or_else(|| title.split_once(" - "))
+                        .map_or_else(|| title_lower.clone(), |(_, n)| n.trim().to_lowercase());
                     let song = Song {
                         title,
                         title_lower,
+                        song_name_lower,
                         source: Source::Remote {
                             entry,
                             host: host.clone(),
                         },
                         parts: vec![],
                         hash: None,
+                        best_score: 0,
                         art_path: None,
                         issue: None,
                     };
@@ -293,13 +331,123 @@ enum Action {
     Search,
     Settings,
     Couch,
+    Random,
+    ToggleFav,
+    CycleSort,
     Text(char),
     Erase,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FilterMode {
+    #[default]
+    All,
+    Playable,
+    Favorites,
+}
+
+impl FilterMode {
+    const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Playable,
+            Self::Playable => Self::Favorites,
+            Self::Favorites => Self::All,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All songs",
+            Self::Playable => "Playable only",
+            Self::Favorites => "★ Favorites",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SortMode {
+    #[default]
+    Artist,
+    Title,
+    Favorites,
+    BestScore,
+}
+
+impl SortMode {
+    const fn next(self) -> Self {
+        match self {
+            Self::Artist => Self::Title,
+            Self::Title => Self::Favorites,
+            Self::Favorites => Self::BestScore,
+            Self::BestScore => Self::Artist,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Artist => "Artist",
+            Self::Title => "Title",
+            Self::Favorites => "Favorites",
+            Self::BestScore => "Best score",
+        }
+    }
+}
+
+fn sort_songs(songs: &mut [Song], sort: SortMode, favs: &BTreeSet<String>) {
+    songs.sort_by(|a, b| {
+        let ord = match sort {
+            SortMode::Artist => a.title_lower.cmp(&b.title_lower),
+            SortMode::Title => a
+                .song_name_lower
+                .cmp(&b.song_name_lower)
+                .then_with(|| a.title_lower.cmp(&b.title_lower)),
+            SortMode::Favorites => b
+                .is_favorite(favs)
+                .cmp(&a.is_favorite(favs))
+                .then_with(|| a.title_lower.cmp(&b.title_lower)),
+            SortMode::BestScore => b
+                .best_score
+                .cmp(&a.best_score)
+                .then_with(|| a.title_lower.cmp(&b.title_lower)),
+        };
+        ord.then_with(|| a.is_remote().cmp(&b.is_remote()))
+    });
+}
+
+fn pick_random_visible(
+    visible: &[usize],
+    songs: &[Song],
+    current: usize,
+    seed: u64,
+) -> Option<usize> {
+    let playable: Vec<usize> = visible
+        .iter()
+        .enumerate()
+        .filter(|&(_, &i)| songs[i].issue.is_none())
+        .map(|(pos, _)| pos)
+        .collect();
+    if playable.is_empty() {
+        return None;
+    }
+    if playable.len() == 1 {
+        return Some(playable[0]);
+    }
+    // Simple xorshift64 mix so repeated rapid presses never repeat the same index.
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let pick = playable[(x as usize) % playable.len()];
+    if pick == current {
+        Some(playable[((x as usize) + 1) % playable.len()])
+    } else {
+        Some(pick)
+    }
+}
+
 #[derive(Default)]
 struct Filter {
-    playable: bool,
+    mode: FilterMode,
     query: String,
     query_lower: String,
     editing: bool,
@@ -310,9 +458,12 @@ impl Filter {
         self.query_lower = self.query.to_lowercase();
     }
 
-    fn matches(&self, song: &Song) -> bool {
-        if self.playable && song.issue.is_some() {
-            return false;
+    fn matches(&self, song: &Song, favs: &BTreeSet<String>) -> bool {
+        match self.mode {
+            FilterMode::All => {}
+            FilterMode::Playable if song.issue.is_some() => return false,
+            FilterMode::Favorites if !song.is_favorite(favs) => return false,
+            _ => {}
         }
         if self.query_lower.is_empty() {
             return true;
@@ -322,10 +473,16 @@ impl Filter {
             .all(|word| song.title_lower.contains(word))
     }
 
-    fn rebuild(&self, songs: &[Song], visible: &mut Vec<usize>, cursor: &mut usize) {
+    fn rebuild(
+        &self,
+        songs: &[Song],
+        favs: &BTreeSet<String>,
+        visible: &mut Vec<usize>,
+        cursor: &mut usize,
+    ) {
         let old = visible.get(*cursor).copied();
         visible.clear();
-        visible.extend((0..songs.len()).filter(|&i| self.matches(&songs[i])));
+        visible.extend((0..songs.len()).filter(|&i| self.matches(&songs[i], favs)));
         *cursor = old
             .and_then(|i| visible.binary_search(&i).ok())
             .unwrap_or(0);
@@ -337,6 +494,9 @@ fn keyboard_action(key: KeyCode) -> Option<Action> {
         KeyCode::F(2) => Action::Settings,
         KeyCode::F(3) => Action::Filter,
         KeyCode::F(4) => Action::Couch,
+        KeyCode::F(5) => Action::Random,
+        KeyCode::F(6) => Action::ToggleFav,
+        KeyCode::F(7) => Action::CycleSort,
         KeyCode::Up => Action::Up,
         KeyCode::Down => Action::Down,
         KeyCode::PageUp => Action::PageUp,
@@ -580,6 +740,9 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut ui = ui::Screen::open().map_err(|e| e.to_string())?;
     let mut game_mode = crate::settings::mode()?;
     let mut theme = crate::settings::theme()?;
+    let mut favs = crate::settings::saved_favorites().unwrap_or_default();
+    let mut sort = SortMode::default();
+    let mut rng_counter: u64 = 1;
     let mut art_cache = ArtCache::new();
     let mut visible: Vec<_> = (0..songs.len()).collect();
     let mut selected = None;
@@ -594,7 +757,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 match chan.try_recv() {
                     Ok(LoadEvent::Song(s)) => {
                         let s = *s;
-                        if filter.matches(&s) {
+                        if filter.matches(&s, &favs) {
                             visible.push(songs.len());
                         }
                         songs.push(s);
@@ -607,15 +770,17 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         scanning = false;
-                        // Sort combined songs alphabetically once scanning finishes, keeping selection.
+                        // Sort combined songs once scanning finishes, keeping selection.
                         let current_title = visible.get(cursor).map(|&i| songs[i].title.clone());
-                        songs.sort_by(|a, b| {
-                            a.title_lower
-                                .cmp(&b.title_lower)
-                                .then_with(|| a.is_remote().cmp(&b.is_remote()))
-                        });
+                        if sort == SortMode::BestScore {
+                            for s in &mut songs {
+                                s.refresh_best_score(game_mode);
+                            }
+                        }
+                        sort_songs(&mut songs, sort, &favs);
                         visible.clear();
-                        visible.extend((0..songs.len()).filter(|&i| filter.matches(&songs[i])));
+                        visible
+                            .extend((0..songs.len()).filter(|&i| filter.matches(&songs[i], &favs)));
                         if let Some(t) = current_title {
                             cursor = visible
                                 .iter()
@@ -650,6 +815,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 songs: &songs,
                 visible: &visible,
                 filter: &filter,
+                favs: &favs,
+                sort,
                 cursor,
                 page,
                 scanning,
@@ -786,18 +953,84 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     filter.query.push(c);
                     filter.sync_lower();
                     filter.editing = true;
-                    filter.rebuild(&songs, &mut visible, &mut cursor);
+                    filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
                 }
                 Action::Text(_) => {}
                 Action::Erase => {
                     filter.query.pop();
                     filter.sync_lower();
-                    filter.rebuild(&songs, &mut visible, &mut cursor);
+                    filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
                 }
                 Action::Filter => {
                     if page == Page::Songs {
-                        filter.playable = !filter.playable;
-                        filter.rebuild(&songs, &mut visible, &mut cursor);
+                        filter.mode = filter.mode.next();
+                        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
+                        status = format!("Filter: {}", filter.mode.label());
+                    }
+                }
+                Action::Random => {
+                    if page == Page::Songs {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.subsec_nanos() as u64);
+                        rng_counter = rng_counter.wrapping_add(1);
+                        if let Some(pos) = pick_random_visible(
+                            &visible,
+                            &songs,
+                            cursor,
+                            nanos ^ rng_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        ) {
+                            cursor = pos;
+                            status = format!("Random pick: {}", songs[visible[cursor]].title);
+                        } else {
+                            status = "No playable songs in the current view.".into();
+                        }
+                    }
+                }
+                Action::ToggleFav => {
+                    if page == Page::Songs
+                        && let Some(&i) = visible.get(cursor)
+                    {
+                        let key = songs[i].fav_key();
+                        let title_key = format!("t:{}", songs[i].title_lower);
+                        let added = if favs.remove(&key) || favs.remove(&title_key) {
+                            false
+                        } else {
+                            favs.insert(key);
+                            true
+                        };
+                        let _ = crate::settings::save_favorites(&favs);
+                        let title = songs[i].title.clone();
+                        if sort == SortMode::Favorites {
+                            sort_songs(&mut songs, sort, &favs);
+                            selected = None;
+                        }
+                        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
+                        status = if added {
+                            format!("★ Favorited: {title}")
+                        } else {
+                            format!("Removed favorite: {title}")
+                        };
+                    }
+                }
+                Action::CycleSort => {
+                    if page == Page::Songs {
+                        sort = sort.next();
+                        let current_title = visible.get(cursor).map(|&i| songs[i].title.clone());
+                        if sort == SortMode::BestScore {
+                            for s in &mut songs {
+                                s.refresh_best_score(game_mode);
+                            }
+                        }
+                        sort_songs(&mut songs, sort, &favs);
+                        selected = None;
+                        visible.clear();
+                        visible
+                            .extend((0..songs.len()).filter(|&i| filter.matches(&songs[i], &favs)));
+                        cursor = current_title
+                            .and_then(|t| visible.iter().position(|&i| songs[i].title == t))
+                            .unwrap_or(0);
+                        status = format!("Sorted by: {}", sort.label());
                     }
                 }
                 Action::Back if page != Page::Songs => {
@@ -815,7 +1048,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     filter.editing = false;
                     filter.query.clear();
                     filter.sync_lower();
-                    filter.rebuild(&songs, &mut visible, &mut cursor);
+                    filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
                 }
                 Action::Back => return Ok(()),
                 Action::PageUp if page == Page::Songs => {
@@ -924,15 +1157,21 @@ mod tests {
     use super::*;
 
     fn fake_song(title: &str, issue: Option<&'static str>) -> Song {
+        let lower = title.to_lowercase();
+        let song_name_lower = title
+            .split_once(" — ")
+            .map_or_else(|| lower.clone(), |(_, n)| n.to_lowercase());
         Song {
             source: Source::Local {
                 dir: PathBuf::new(),
                 library_name: "songs".into(),
             },
             title: title.into(),
-            title_lower: title.to_lowercase(),
+            title_lower: lower,
+            song_name_lower,
             parts: vec![],
             hash: None,
+            best_score: 0,
             art_path: None,
             issue,
         }
@@ -940,7 +1179,7 @@ mod tests {
 
     #[test]
     fn filter_matches_any_word_order_and_preserves_selection() {
-        let songs = vec![
+        let mut songs = vec![
             fake_song("Iron Maiden — Run to the Hills", None),
             fake_song(
                 "DragonForce — Through the Fire and Flames",
@@ -948,20 +1187,33 @@ mod tests {
             ),
             fake_song("Rush — YYZ", None),
         ];
+        let mut favs = BTreeSet::new();
         let mut visible = vec![0, 1, 2];
         let mut cursor = 2;
         let mut filter = Filter {
-            playable: true,
+            mode: FilterMode::Playable,
             ..Default::default()
         };
-        filter.rebuild(&songs, &mut visible, &mut cursor);
+        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
         assert_eq!(visible, vec![0, 2]);
         assert_eq!(cursor, 1);
 
+        // Favorites filter + Title/Favorites sort + Random pick
+        favs.insert(songs[2].fav_key());
+        filter.mode = FilterMode::Favorites;
+        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
+        assert_eq!(visible, vec![2]);
+        assert_eq!(pick_random_visible(&visible, &songs, 0, 42), Some(0));
+
+        sort_songs(&mut songs, SortMode::Favorites, &favs);
+        assert_eq!(songs[0].title, "Rush — YYZ");
+
+        filter.mode = FilterMode::All;
         filter.query = "hills maiden".into();
         filter.sync_lower();
-        filter.rebuild(&songs, &mut visible, &mut cursor);
-        assert_eq!(visible, vec![0]);
+        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(songs[visible[0]].title, "Iron Maiden — Run to the Hills");
         assert_eq!(cursor, 0);
     }
 
@@ -1023,5 +1275,28 @@ mod tests {
         assert_eq!(found[0].0, "Alpha");
         assert_eq!(found[0].1, "Local · pack_a");
         assert_eq!(found[1].0, "Beta");
+    }
+
+    #[test]
+    fn sort_modes_and_random_picker_behave_predictably() {
+        let mut s1 = fake_song("Zeta — Alpha", None);
+        s1.best_score = 500;
+        let mut s2 = fake_song("Beta — Omega", None);
+        s2.best_score = 900;
+        let mut songs = vec![s1, s2];
+        let mut favs = BTreeSet::new();
+        favs.insert(songs[0].fav_key());
+
+        sort_songs(&mut songs, SortMode::Artist, &favs);
+        assert_eq!(songs[0].title, "Beta — Omega");
+        sort_songs(&mut songs, SortMode::Title, &favs);
+        assert_eq!(songs[0].title, "Zeta — Alpha");
+        sort_songs(&mut songs, SortMode::BestScore, &favs);
+        assert_eq!(songs[0].title, "Beta — Omega");
+        sort_songs(&mut songs, SortMode::Favorites, &favs);
+        assert_eq!(songs[0].title, "Zeta — Alpha");
+
+        let pick = pick_random_visible(&[0, 1], &songs, 0, 42).unwrap();
+        assert_eq!(pick, 1);
     }
 }

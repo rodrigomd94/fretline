@@ -37,7 +37,6 @@ impl FretMask {
         Self(bits)
     }
 
-    #[cfg(test)]
     #[inline]
     pub const fn raw(self) -> u8 {
         self.0

@@ -2,6 +2,7 @@ use crate::{game::Mode, input::Inputs, instrument::FretMask, theme::Theme};
 use crossterm::event::KeyCode;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     fs,
     io::{self, Write},
@@ -147,6 +148,23 @@ pub fn sources_summary(libs: &[LocalLibrary], server: Option<&str>, server_on: b
         (n, false) => format!("{n} local"),
         (n, true) => format!("{n} local + server"),
     }
+}
+
+pub fn saved_favorites() -> Result<BTreeSet<String>, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(BTreeSet::new());
+    };
+    match fs::read_to_string(root.join("favorites.json")) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("Invalid favorites.json: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn save_favorites(favs: &BTreeSet<String>) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    let json = serde_json::to_string_pretty(favs).map_err(|e| e.to_string())?;
+    crate::atomic_write(&root.join("favorites.json"), json.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn parse_fps(raw: &str) -> Result<u16, String> {

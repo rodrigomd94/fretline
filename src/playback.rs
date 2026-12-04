@@ -23,13 +23,15 @@ use crate::{
 pub struct ClockAnchor {
     pub song_secs: f64,
     pub at: Instant,
+    pub speed: f64,
 }
 
 impl ClockAnchor {
     #[inline]
     pub fn song_time_at(self, when: Instant) -> f64 {
-        self.song_secs + when.saturating_duration_since(self.at).as_secs_f64()
-            - self.at.saturating_duration_since(when).as_secs_f64()
+        let delta = when.saturating_duration_since(self.at).as_secs_f64()
+            - self.at.saturating_duration_since(when).as_secs_f64();
+        self.song_secs + delta * self.speed
     }
 }
 
@@ -101,6 +103,7 @@ pub fn audio_clock_line(record: &str) -> Option<f64> {
 pub fn clock_reader(
     pipe: ChildStderr,
     offset: f64,
+    speed: f64,
 ) -> (AudioClock, JoinHandle<io::Result<String>>) {
     let clock = AudioClock::new();
     let writer = clock.clone();
@@ -117,8 +120,9 @@ pub fn clock_reader(
                 for line in String::from_utf8_lossy(&record).lines() {
                     if let Some(now) = audio_clock_line(line) {
                         writer.update(ClockAnchor {
-                            song_secs: now + offset,
+                            song_secs: now * speed + offset,
                             at: Instant::now(),
+                            speed,
                         });
                     } else if !line.contains("aq=") && !line.trim().is_empty() {
                         diagnostic = line.trim().to_owned();
@@ -208,13 +212,15 @@ pub fn playback(
     players: &[Instrument],
     start: f64,
     end: Option<f64>,
+    speed: f64,
     mut on_tick: impl FnMut(PlaybackTick<'_, '_>) -> io::Result<Option<Stop>>,
 ) -> Result<Stop, String> {
+    let speed = speed.clamp(0.5, 1.0);
     let fps = crate::settings::fps()?;
     let period = Duration::from_secs_f64(1. / f64::from(fps));
     let (backend, clock, control) = if !players.is_empty()
         && let Some(plan) = audio.stem_plan(players)
-        && let Some(live) = LiveMixer::try_start(audio, &plan, start, end)
+        && let Some(live) = LiveMixer::try_start(audio, &plan, start, end, speed)
     {
         let clock = live.clock.clone();
         let control = live.control.clone();
@@ -233,14 +239,14 @@ pub fn playback(
             "-sync",
             "audio",
         ]);
-        let offset = audio.input(&mut command, start, end);
+        let offset = audio.input(&mut command, start, end, speed);
         let mut child = command
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("can't start ffplay (install FFmpeg with ffplay): {e}"))?;
-        let (clock, reader) = clock_reader(child.stderr.take().unwrap(), offset);
+        let (clock, reader) = clock_reader(child.stderr.take().unwrap(), offset, speed);
         (
             Backend::Ffplay { child, reader },
             clock,

@@ -369,6 +369,10 @@ impl Game {
             .any(|h| h.lane == lane || h.lane == OPEN_LANE)
     }
 
+    pub fn is_holding_any(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub fn dead_tail(&self, note: usize, lane: usize) -> bool {
         note < self.next && !self.holding(note, lane)
     }

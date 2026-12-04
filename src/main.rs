@@ -193,6 +193,19 @@ fn parse_play_args(args: &[String]) -> Result<ParsedPlayArgs<'_>, String> {
                 );
                 i += 2;
             }
+            "--speed" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--speed requires a percentage between 50 and 100")?;
+                let pct = raw
+                    .trim_end_matches('%')
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (50..=100).contains(n))
+                    .ok_or("--speed must be between 50 and 100")?;
+                opts.speed = Some(pct);
+                i += 2;
+            }
             "--record" => {
                 let path = args
                     .get(i + 1)
@@ -230,7 +243,7 @@ fn parse_play_args(args: &[String]) -> Result<ParsedPlayArgs<'_>, String> {
             }
             _ => {
                 return Err(
-                    "expected [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast] [--json]"
+                    "expected [difficulty] [--loop START END [PASSES]] [--speed 50..100] [--theme NAME] [--record FILE.cast] [--json]"
                         .into(),
                 );
             }
@@ -285,13 +298,13 @@ fretline — Linux terminal five-fret rhythm game
 
 Usage:
   fretline browse [library-folder|server-url]
-  fretline play <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast] [--json]
-  fretline preview <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast]
+  fretline play <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--speed 50..100] [--theme NAME] [--record FILE.cast] [--json]
+  fretline preview <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--speed 50..100] [--theme NAME] [--record FILE.cast]
   fretline inspect [--json] <song-folder>
   fretline tab <song-folder> [lead|bass|rhythm|coop] [difficulty] [START END]
   fretline calibrate
   fretline server [server-url|off]
-  fretline attach --player 2 [--addr HOST:PORT]
+  fretline attach --player 2 [--play] [--addr HOST:PORT]
   fretline --version | -V
   fretline --help | -h
 
@@ -309,6 +322,33 @@ Environment variables:
   FRETLINE_ATTACH_ADDR=H:P    Also accept TCP P2 display connections (for SSH/LAN)
   NO_COLOR=1                  Disable terminal lane colors";
 
+fn parse_attach_args(rest: &[String]) -> Result<(Option<&str>, bool), String> {
+    let usage = "Usage: fretline attach --player 2 [--play] [--addr HOST:PORT]";
+    if rest.first().map(String::as_str) != Some("2") {
+        return Err(usage.into());
+    }
+    let mut addr = None;
+    let mut play = false;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--play" => {
+                play = true;
+                i += 1;
+            }
+            "--addr" => {
+                let value = rest.get(i + 1).ok_or(usage)?;
+                if addr.replace(value.as_str()).is_some() {
+                    return Err(usage.into());
+                }
+                i += 2;
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    Ok((addr, play))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let result = match (args.next(), args.next()) {
@@ -324,16 +364,7 @@ fn main() -> ExitCode {
         (Some(cmd), arg) if cmd == "server" && args.len() == 0 => remote::configure(arg.as_deref()),
         (Some(cmd), Some(flag)) if cmd == "attach" && flag == "--player" => {
             let rest: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            match rest
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice()
-            {
-                ["2"] => attach::run(None),
-                ["2", "--addr", addr] => attach::run(Some(addr)),
-                _ => Err("Usage: fretline attach --player 2 [--addr HOST:PORT]".into()),
-            }
+            parse_attach_args(&rest).and_then(|(addr, play)| attach::run(addr, play))
         }
         (Some(cmd), dir) if cmd == "browse" && args.len() == 0 => {
             browser::run(dir.as_deref().map(Path::new))
@@ -411,6 +442,8 @@ mod tests {
             "--loop",
             "10",
             "20",
+            "--speed",
+            "75%",
             "--theme",
             "synthwave",
             "--record",
@@ -427,6 +460,7 @@ mod tests {
                 passes: 3
             })
         );
+        assert_eq!(p.opts.speed, Some(75));
         assert_eq!(p.opts.theme, Some(Theme::Synthwave));
         assert_eq!(p.opts.record, Some(PathBuf::from("demo.cast")));
         assert!(p.opts.json);
@@ -444,8 +478,30 @@ mod tests {
         assert!(parse_play_args(&s(&["--loop", "20", "10"])).is_err());
         assert!(parse_play_args(&s(&["--loop", "10", "20", "0"])).is_err());
         assert!(parse_play_args(&s(&["--loop", "-1", "5"])).is_err());
+        assert!(parse_play_args(&s(&["--speed", "40"])).is_err());
+        assert!(parse_play_args(&s(&["--speed", "110"])).is_err());
         assert!(parse_play_args(&s(&["--theme", "unknown"])).is_err());
         assert!(parse_play_args(&s(&["--bad"])).is_err());
+    }
+
+    #[test]
+    fn parses_attach_arguments() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_attach_args(&s(&["2"])).unwrap(), (None, false));
+        assert_eq!(
+            parse_attach_args(&s(&["2", "--play"])).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            parse_attach_args(&s(&["2", "--addr", "127.0.0.1:9999", "--play"])).unwrap(),
+            (Some("127.0.0.1:9999"), true)
+        );
+        assert_eq!(
+            parse_attach_args(&s(&["2", "--play", "--addr", "10.0.0.2:7777"])).unwrap(),
+            (Some("10.0.0.2:7777"), true)
+        );
+        assert!(parse_attach_args(&s(&["1"])).is_err());
+        assert!(parse_attach_args(&s(&["2", "--addr"])).is_err());
     }
 
     #[test]

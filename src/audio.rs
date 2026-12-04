@@ -136,7 +136,15 @@ impl SongAudio {
     }
 
     /// Build an `ffmpeg` command decoding a local group of stems into 48 kHz stereo `s16le` PCM on stdout.
-    pub fn decode_pcm_command(&self, files: &[String], start: f64, end: Option<f64>) -> Command {
+    pub fn decode_pcm_command(
+        &self,
+        files: &[String],
+        start: f64,
+        end: Option<f64>,
+        speed: f64,
+    ) -> Command {
+        let speed = speed.clamp(0.5, 1.0);
+        let slowed = (speed - 1.0).abs() > 1e-3;
         let mut cmd = Command::new("ffmpeg");
         cmd.current_dir(&self.dir).args([
             "-hide_banner",
@@ -156,9 +164,12 @@ impl SongAudio {
                 cmd.args(["-t", &format!("{:.6}", (end - start).max(0.0))]);
             }
             cmd.args(["-i", &files[0]]);
+            if slowed {
+                cmd.args(["-af", &format!("atempo={speed:.4}")]);
+            }
         } else {
             cmd.args(["-filter_threads", "1"]);
-            let graph = Self::lavfi_graph(files, start, end);
+            let graph = Self::lavfi_graph(files, start, end, speed);
             cmd.args(["-f", "lavfi", "-i", &graph]);
         }
         cmd.args([
@@ -167,8 +178,8 @@ impl SongAudio {
         cmd
     }
 
-    fn lavfi_graph(files: &[String], start: f64, end: Option<f64>) -> String {
-        let mut graph = String::with_capacity(files.len() * 96 + 64);
+    fn lavfi_graph(files: &[String], start: f64, end: Option<f64>, speed: f64) -> String {
+        let mut graph = String::with_capacity(files.len() * 96 + 80);
         // Seek demuxers close to `start` so resuming or looping late in a song
         // doesn't decode and discard minutes of every stem on low-power CPUs.
         let seek_point = (start > 1.0).then_some((start - 0.5).max(0.0));
@@ -198,12 +209,17 @@ impl SongAudio {
             }
             graph.push_str(",asetpts=PTS-STARTPTS");
         }
+        if (speed - 1.0).abs() > 1e-3 {
+            let _ = write!(graph, ",atempo={speed:.4}");
+        }
         graph
     }
 
     // Return the offset from the player clock to absolute chart time. Native
-    // file seeks report absolute time; a trimmed filter graph starts at zero.
-    pub fn input(&self, cmd: &mut Command, start: f64, end: Option<f64>) -> f64 {
+    // file seeks report absolute time; trimmed or slowed graphs start at zero.
+    pub fn input(&self, cmd: &mut Command, start: f64, end: Option<f64>, speed: f64) -> f64 {
+        let speed = speed.clamp(0.5, 1.0);
+        let slowed = (speed - 1.0).abs() > 1e-3;
         cmd.current_dir(&self.dir);
         if let Some(url) = &self.stream {
             // Don't probe playlists or nested formats from a remote library.
@@ -235,11 +251,15 @@ impl SongAudio {
             }
             cmd.arg("-i")
                 .arg(self.stream.as_deref().unwrap_or_else(|| &self.stems[0].1));
+            if slowed {
+                cmd.args(["-af", &format!("asetpts=PTS-STARTPTS,atempo={speed:.4}")]);
+                return start;
+            }
             return 0.;
         }
         cmd.args(["-filter_threads", "1"]);
         let files: Vec<String> = self.stems.iter().map(|(_, f)| f.clone()).collect();
-        let graph = Self::lavfi_graph(&files, start, end);
+        let graph = Self::lavfi_graph(&files, start, end, speed);
         cmd.args(["-f", "lavfi", "-i", &graph]);
         start
     }
@@ -286,7 +306,7 @@ mod tests {
         fs::write(dir.path().join("guitar.ogg"), b"").unwrap();
         let audio = SongAudio::discover(dir.path()).unwrap();
         let mut cmd = Command::new("ffplay");
-        let offset = audio.input(&mut cmd, 30.0, Some(40.0));
+        let offset = audio.input(&mut cmd, 30.0, Some(40.0), 0.75);
         assert_eq!(offset, 30.0);
         let args: Vec<_> = cmd
             .get_args()
@@ -294,7 +314,7 @@ mod tests {
             .collect();
         let graph = args.last().unwrap();
         assert!(graph.contains("seek_point=29.500"));
-        assert!(graph.contains("atrim=start=30:end=40,asetpts=PTS-STARTPTS"));
+        assert!(graph.contains("atrim=start=30:end=40,asetpts=PTS-STARTPTS,atempo=0.7500"));
     }
 
     #[test]
@@ -303,7 +323,7 @@ mod tests {
         fs::write(dir.path().join("song.opus"), b"").unwrap();
         let audio = SongAudio::discover(dir.path()).unwrap();
         let mut cmd = Command::new("ffplay");
-        let offset = audio.input(&mut cmd, 12.5, Some(20.0));
+        let offset = audio.input(&mut cmd, 12.5, Some(20.0), 1.0);
         assert_eq!(offset, 0.0);
         let args: Vec<_> = cmd
             .get_args()

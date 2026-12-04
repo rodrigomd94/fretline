@@ -98,7 +98,7 @@ pub fn with_inputs(inputs: &mut Inputs) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("ffplay: {e}"))?;
-    let (clock, reader) = clock_reader(child.stderr.take().unwrap(), 0.);
+    let (clock, reader) = clock_reader(child.stderr.take().unwrap(), 0., 1.);
     let mut taps = Taps::default();
     let mut cancelled = false;
     let result = (|| -> io::Result<()> {

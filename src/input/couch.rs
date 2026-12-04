@@ -13,6 +13,8 @@ pub struct CouchInputs {
     devices: Vec<Inputs>,
 }
 
+const REMOTE_SEAT: usize = usize::MAX;
+
 impl CouchInputs {
     pub fn session<T>(
         host: &mut Inputs,
@@ -64,6 +66,9 @@ impl CouchInputs {
     }
 
     fn name(&self, id: usize) -> Option<&str> {
+        if id == REMOTE_SEAT {
+            return Some("Attached P2");
+        }
         let d = &self.devices[id];
         if d.keyboard.is_some() {
             Some("Keyboard")
@@ -83,16 +88,26 @@ impl CouchInputs {
         let mut redraw = true;
         let mut notice = "";
         let mut buf = String::with_capacity(1024);
+        let mut last_remote = false;
+        let mut remote_prev_held = FretMask::EMPTY;
         loop {
+            let mut remote_events = Vec::new();
+            let mut remote_connected = false;
             if let Some(d) = &mut display {
                 d.waiting();
+                remote_events = d.poll_inputs();
+                remote_connected = d.remote_play_active();
+            }
+            if remote_connected != last_remote {
+                last_remote = remote_connected;
+                redraw = true;
             }
             let claiming = seats.len() < 2;
             if redraw {
                 buf.clear();
                 let _ = writeln!(
                     buf,
-                    "\x1b[HCOUCH CO-OP   ·   Optional display: fretline attach --player 2\x1b[K\n\x1b[K"
+                    "\x1b[HCOUCH CO-OP   ·   Optional P2: fretline attach --player 2 [--play]\x1b[K\n\x1b[K"
                 );
                 for (p, &id) in seats.iter().enumerate() {
                     let _ = writeln!(
@@ -117,6 +132,17 @@ impl CouchInputs {
                                 if seats.contains(&i) { " (claimed)" } else { "" }
                             );
                         }
+                    }
+                    if remote_connected {
+                        let _ = writeln!(
+                            buf,
+                            "  Attached P2 (--play){}\x1b[K",
+                            if seats.contains(&REMOTE_SEAT) {
+                                " (claimed)"
+                            } else {
+                                ""
+                            }
+                        );
                     }
                     let _ = writeln!(
                         buf,
@@ -152,6 +178,21 @@ impl CouchInputs {
             }
             let active_seat = (!claiming).then(|| seats[picks.len()]);
             let mut action = None;
+            for ev in &remote_events {
+                let press = ev.held.rising_edges(remote_prev_held);
+                remote_prev_held = ev.held;
+                if claiming && seats.len() == 1 && remote_connected && ev.strum {
+                    action = Some((REMOTE_SEAT, KeyCode::Char(' ')));
+                } else if !claiming && active_seat == Some(REMOTE_SEAT) {
+                    if ev.strum {
+                        action = Some((REMOTE_SEAT, KeyCode::Down));
+                    } else if press.contains(FretMask::GREEN) {
+                        action = Some((REMOTE_SEAT, KeyCode::Enter));
+                    } else if press.contains(FretMask::RED) || ev.pause {
+                        action = Some((REMOTE_SEAT, KeyCode::Esc));
+                    }
+                }
+            }
             for (id, d) in self.devices.iter_mut().enumerate() {
                 if d.guitar.is_none() && d.keyboard.is_none() {
                     continue;
@@ -159,7 +200,9 @@ impl CouchInputs {
                 if claiming {
                     d.repeat = MenuRepeat::default();
                 }
-                let can_pick = claiming || active_seat == Some(id);
+                let can_pick = claiming
+                    || active_seat == Some(id)
+                    || (active_seat == Some(REMOTE_SEAT) && id == 0);
                 let batch = d.events(true, |_, before, held, dir| {
                     let press = held.rising_edges(before);
                     if let Some(down) = dir {
@@ -271,7 +314,13 @@ impl CouchInputs {
     ) -> Result<T, String> {
         let names = setup.ids.map(|id| self.name(id).unwrap().to_owned());
         let term_size = self.devices[0].term_size;
-        let mut players = setup.ids.map(|id| std::mem::take(&mut self.devices[id]));
+        let mut players = setup.ids.map(|id| {
+            if id == REMOTE_SEAT {
+                Inputs::default()
+            } else {
+                std::mem::take(&mut self.devices[id])
+            }
+        });
         for p in &mut players {
             p.term_size = term_size;
         }
@@ -286,7 +335,9 @@ impl CouchInputs {
             players[0].admin_keys = false;
         }
         for (id, d) in setup.ids.into_iter().zip(players) {
-            self.devices[id] = d;
+            if id != REMOTE_SEAT {
+                self.devices[id] = d;
+            }
         }
         result
     }

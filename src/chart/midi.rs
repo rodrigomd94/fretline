@@ -1,5 +1,8 @@
 //! Read named five-fret MIDI parts into chart ticks on one conductor timeline.
-use super::{Chart, Metadata, Timing, Track, content_hash, mark_star, playable_parts_list};
+use super::{
+    Chart, Metadata, Section, Timing, Track, content_hash, mark_star, parse_section_label,
+    playable_parts_list,
+};
 use crate::instrument::{FretMask, Instrument, LANE_SLOTS, OPEN_LANE, OPEN_SLOT, Parts, lane_slot};
 use midly::{Format, MetaMessage, MidiMessage, Smf, TrackEventKind};
 use std::collections::BTreeMap;
@@ -142,6 +145,7 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
     let (smf, resolution) = parse_header(bytes)?;
     let mut parts = Parts::new();
     let mut tempos = BTreeMap::from([(0, 0.5)]);
+    let mut sections = BTreeMap::<u64, String>::new();
     let mut sys_starts: Vec<((u8, u8), u64)> = Vec::new();
     let mut active: Vec<((u8, u8), u64)> = Vec::new();
     let mut phrases = Vec::new();
@@ -170,6 +174,13 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
         for e in events {
             tick += u64::from(e.delta.as_int());
             match e.kind {
+                TrackEventKind::Meta(MetaMessage::Text(raw)) => {
+                    if let Ok(text) = std::str::from_utf8(raw)
+                        && let Some(name) = parse_section_label(text)
+                    {
+                        sections.insert(tick, name);
+                    }
+                }
                 TrackEventKind::Meta(MetaMessage::Tempo(us)) => {
                     if us.as_int() == 0 {
                         return Err("invalid zero MIDI tempo".into());
@@ -279,6 +290,10 @@ pub fn parse(bytes: &[u8]) -> Result<Chart, String> {
             offset: 0.,
             tempos,
         },
+        sections: sections
+            .into_iter()
+            .map(|(tick, name)| Section { tick, name })
+            .collect(),
         hash: content_hash(bytes),
     })
 }

@@ -1,4 +1,4 @@
-use super::{DIFFICULTIES, Filter, Page, Song};
+use super::{DIFFICULTIES, Filter, Page, Song, SortMode};
 use crate::{art::ART_ROWS, game::Mode, instrument::Selection, theme::Theme};
 use crossterm::{
     cursor::Show,
@@ -13,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
-use std::{fmt::Write as _, io};
+use std::{collections::BTreeSet, fmt::Write as _, io};
 
 pub(super) struct Screen {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
@@ -41,6 +41,8 @@ pub(super) struct View<'a> {
     pub songs: &'a [Song],
     pub visible: &'a [usize],
     pub filter: &'a Filter,
+    pub favs: &'a BTreeSet<String>,
+    pub sort: SortMode,
     pub cursor: usize,
     pub page: Page,
     pub scanning: bool,
@@ -53,8 +55,12 @@ pub(super) struct View<'a> {
     pub status: &'a str,
 }
 
-fn format_details(song: &Song, mode: Mode) -> String {
-    let mut out = format!("Source: {}\n", song.source_label());
+fn format_details(song: &Song, mode: Mode, favorite: bool) -> String {
+    let mut out = format!(
+        "Source: {}{}\n",
+        song.source_label(),
+        if favorite { "  ·  ★ Favorite" } else { "" }
+    );
     if let Some(issue) = song.issue {
         out.push_str(issue);
         return out;
@@ -117,14 +123,11 @@ impl View<'_> {
             bold
         };
         let title = format!(
-            " FRETLINE  /  LIBRARY    {} / {}   {}   [{}]   ({}){}",
+            " FRETLINE  /  LIBRARY    {} / {}   {}   Sort: {}   [{}]   ({}){}",
             self.visible.len(),
             self.songs.len(),
-            if self.filter.playable {
-                "Playable only"
-            } else {
-                "All songs"
-            },
+            self.filter.mode.label(),
+            self.sort.label(),
             self.game_mode.name(),
             self.sources_label,
             if self.scanning { " · Scanning…" } else { "" }
@@ -201,7 +204,17 @@ impl View<'_> {
                     .take(page_rows)
                     .map(|&i| {
                         let s = &self.songs[i];
-                        let mut spans = Vec::with_capacity(3);
+                        let mut spans = Vec::with_capacity(4);
+                        if s.is_favorite(self.favs) {
+                            let style = if self.color {
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            };
+                            spans.push(Span::styled("★ ", style));
+                        }
                         if self.show_badges {
                             let (tag, color) = if s.is_remote() {
                                 ("[SRV] ", Color::Cyan)
@@ -251,7 +264,9 @@ impl View<'_> {
         }
         if area.width >= 76 {
             let name = selected.map_or("", |s| s.title.as_str());
-            let details = selected.map_or_else(String::new, |s| format_details(s, self.game_mode));
+            let details = selected.map_or_else(String::new, |s| {
+                format_details(s, self.game_mode, s.is_favorite(self.favs))
+            });
             let block = Block::bordered().title(" Selected song ");
             let inner = block.inner(detail);
             f.render_widget(block, detail);
@@ -278,7 +293,7 @@ impl View<'_> {
         }
         f.render_widget(
             Paragraph::new(format!(
-                "{}\nF4: couch co-op   Enter/green: select   ↑↓/PgUp/PgDn/strum: move   Esc/red: back   F2/Blue: settings   F3/Yellow: filter",
+                "{}\nEnter/G: play  F2/B: settings  F3/Y: filter  F4: co-op  F5: random  F6: ★fav  F7: sort  Esc/R: back",
                 self.status
             ))
             .wrap(Wrap { trim: true }),

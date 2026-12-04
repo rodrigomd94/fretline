@@ -7,7 +7,7 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -35,6 +35,7 @@ pub struct MixerControl {
 
 struct MixerShared {
     muted: [AtomicBool; MAX_PLAYERS],
+    whammy: [AtomicU8; MAX_PLAYERS],
     clunk_seq: AtomicU64,
     has_stem: [bool; MAX_PLAYERS],
     stem_mute_enabled: bool,
@@ -45,6 +46,7 @@ impl MixerControl {
         Self {
             shared: Arc::new(MixerShared {
                 muted: [const { AtomicBool::new(false) }; MAX_PLAYERS],
+                whammy: [const { AtomicU8::new(0) }; MAX_PLAYERS],
                 clunk_seq: AtomicU64::new(0),
                 has_stem: [false; MAX_PLAYERS],
                 stem_mute_enabled: false,
@@ -56,6 +58,7 @@ impl MixerControl {
         Self {
             shared: Arc::new(MixerShared {
                 muted: [const { AtomicBool::new(false) }; MAX_PLAYERS],
+                whammy: [const { AtomicU8::new(0) }; MAX_PLAYERS],
                 clunk_seq: AtomicU64::new(0),
                 has_stem,
                 stem_mute_enabled,
@@ -67,6 +70,13 @@ impl MixerControl {
     pub fn set_muted(&self, player: usize, muted: bool) {
         if let Some(slot) = self.shared.muted.get(player) {
             slot.store(muted && self.shared.stem_mute_enabled, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn set_whammy(&self, player: usize, depth: u8) {
+        if let Some(slot) = self.shared.whammy.get(player) {
+            slot.store(depth.min(100), Ordering::Relaxed);
         }
     }
 
@@ -123,17 +133,78 @@ impl ClunkSynth {
     }
 }
 
-/// Mix backing PCM + gain-ramped controllable stems + optional miss clunk into `out`.
+/// Smooth fractional-delay pitch vibrato applied to an isolated instrument stem
+/// while whammying a held sustain. Zero latency & bit-exact dry bypass when idle.
+struct WhammyDsp {
+    buf: Vec<[f32; CHANNELS]>,
+    write: usize,
+    phase: f32,
+    depth: f32,
+}
+
+impl WhammyDsp {
+    const LEN: usize = 2048; // ~42.6 ms at 48 kHz
+    const MASK: usize = Self::LEN - 1;
+    const LFO_STEP: f32 = 2.0 * std::f32::consts::PI * 5.5 / SAMPLE_RATE as f32;
+    const DEPTH_STEP: f32 = 1.0 / 1200.0; // ~25 ms smooth depth ramp
+
+    fn new() -> Self {
+        Self {
+            buf: vec![[0.0; CHANNELS]; Self::LEN],
+            write: 0,
+            phase: 0.0,
+            depth: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, dry: [f32; CHANNELS], target_depth: f32) -> [f32; CHANNELS] {
+        self.buf[self.write] = dry;
+        let w = self.write;
+        self.write = (self.write + 1) & Self::MASK;
+
+        if self.depth < target_depth {
+            self.depth = (self.depth + Self::DEPTH_STEP).min(target_depth);
+        } else if self.depth > target_depth {
+            self.depth = (self.depth - Self::DEPTH_STEP).max(target_depth);
+        }
+        if self.depth <= 1e-4 {
+            self.phase = 0.0;
+            return dry;
+        }
+        self.phase += Self::LFO_STEP;
+        if self.phase >= std::f32::consts::TAU {
+            self.phase -= std::f32::consts::TAU;
+        }
+        // Modulate delay between ~5 ms and ~10.5 ms -> classic ~1-semitone whammy vibrato.
+        let lfo = 0.5 - 0.5 * self.phase.cos();
+        let delay = 240.0 + 260.0 * self.depth * lfo;
+        let d_int = delay as usize;
+        let frac = delay - d_int as f32;
+        let i0 = w.wrapping_sub(d_int) & Self::MASK;
+        let i1 = w.wrapping_sub(d_int + 1) & Self::MASK;
+        let mix = (self.depth * 4.0).min(1.0);
+        let mut out = [0.0f32; CHANNELS];
+        for ch in 0..CHANNELS {
+            let wet = self.buf[i0][ch] * (1.0 - frac) + self.buf[i1][ch] * frac;
+            out[ch] = dry[ch] * (1.0 - mix) + wet * mix;
+        }
+        out
+    }
+}
+
+/// Mix backing PCM + gain-ramped, whammy-modulated controllable stems + optional miss clunk into `out`.
 fn mix_chunk(
     backing: &[i16],
-    stems: &[(&[i16], f32)],
+    stems: &[(&[i16], f32, f32)],
     gains: &mut [f32],
+    whammies: &mut [WhammyDsp],
     clunk: &mut ClunkSynth,
     out: &mut [i16],
 ) {
     let frames = out.len() / CHANNELS;
     for f in 0..frames {
-        for (gain, (_, target)) in gains.iter_mut().zip(stems.iter()) {
+        for (gain, (_, target, _)) in gains.iter_mut().zip(stems.iter()) {
             if *gain < *target {
                 *gain = (*gain + RAMP_STEP).min(*target);
             } else if *gain > *target {
@@ -142,14 +213,22 @@ fn mix_chunk(
         }
         let sfx = clunk.next_sample();
         let base = f * CHANNELS;
-        for ch in 0..CHANNELS {
-            let idx = base + ch;
-            let mut sum = f32::from(backing[idx]) + sfx;
-            for ((pcm, _), &gain) in stems.iter().zip(gains.iter()) {
-                sum += f32::from(pcm[idx]) * gain;
-            }
-            out[idx] = sum.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let mut sum = [
+            f32::from(backing[base]) + sfx,
+            f32::from(backing[base + 1]) + sfx,
+        ];
+        for (((pcm, _, whammy_target), &gain), dsp) in
+            stems.iter().zip(gains.iter()).zip(whammies.iter_mut())
+        {
+            let sample = dsp.process(
+                [f32::from(pcm[base]), f32::from(pcm[base + 1])],
+                *whammy_target,
+            );
+            sum[0] += sample[0] * gain;
+            sum[1] += sample[1] * gain;
         }
+        out[base] = sum[0].clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        out[base + 1] = sum[1].clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
     }
 }
 
@@ -509,8 +588,9 @@ impl PcmPipe {
         files: &[String],
         start: f64,
         end: Option<f64>,
+        speed: f64,
     ) -> io::Result<Self> {
-        let mut cmd = audio.decode_pcm_command(files, start, end);
+        let mut cmd = audio.decode_pcm_command(files, start, end, speed);
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -582,17 +662,19 @@ impl LiveMixer {
         plan: &StemPlan,
         start: f64,
         end: Option<f64>,
+        speed: f64,
     ) -> Option<Self> {
+        let speed = speed.clamp(0.5, 1.0);
         let mut sink = AudioSink::open()?;
         let mut backing_pipe = if plan.backing.is_empty() {
             None
         } else {
-            Some(PcmPipe::spawn(audio, &plan.backing, start, end).ok()?)
+            Some(PcmPipe::spawn(audio, &plan.backing, start, end, speed).ok()?)
         };
         let mut stem_pipes = Vec::with_capacity(plan.controllable.len());
         let mut has_stem = [false; MAX_PLAYERS];
         for (file, owners) in &plan.controllable {
-            let pipe = PcmPipe::spawn(audio, std::slice::from_ref(file), start, end).ok()?;
+            let pipe = PcmPipe::spawn(audio, std::slice::from_ref(file), start, end, speed).ok()?;
             for &p in owners {
                 if let Some(slot) = has_stem.get_mut(p) {
                     *slot = true;
@@ -616,6 +698,8 @@ impl LiveMixer {
                 .map(|_| vec![0i16; CHUNK_SAMPLES])
                 .collect();
             let mut gains = vec![1.0f32; stem_pipes.len()];
+            let mut whammies: Vec<WhammyDsp> =
+                (0..stem_pipes.len()).map(|_| WhammyDsp::new()).collect();
             let mut mix_out = vec![0i16; CHUNK_SAMPLES];
             let mut clunk = ClunkSynth::default();
             let mut last_clunk = shared.clunk_seq.load(Ordering::Relaxed);
@@ -640,7 +724,8 @@ impl LiveMixer {
                         last_clunk = seq;
                         clunk.trigger();
                     }
-                    let mut stem_views: Vec<(&[i16], f32)> = Vec::with_capacity(stem_pipes.len());
+                    let mut stem_views: Vec<(&[i16], f32, f32)> =
+                        Vec::with_capacity(stem_pipes.len());
                     for ((_, owners), buf) in stem_pipes.iter().zip(stem_bufs.iter()) {
                         // If two co-op players share one stem, keep it audible unless all owners are muted.
                         let all_muted = !owners.is_empty()
@@ -651,12 +736,24 @@ impl LiveMixer {
                                     .is_some_and(|m| m.load(Ordering::Relaxed))
                             });
                         let target = if all_muted { 0.0 } else { 1.0 };
-                        stem_views.push((buf.as_slice(), target));
+                        let max_whammy = owners
+                            .iter()
+                            .filter_map(|&p| shared.whammy.get(p))
+                            .map(|w| w.load(Ordering::Relaxed))
+                            .max()
+                            .unwrap_or(0);
+                        let whammy_depth = if !all_muted && max_whammy > 10 {
+                            f32::from(max_whammy) / 100.0
+                        } else {
+                            0.0
+                        };
+                        stem_views.push((buf.as_slice(), target, whammy_depth));
                     }
                     mix_chunk(
                         &backing_buf,
                         &stem_views,
                         &mut gains,
+                        &mut whammies,
                         &mut clunk,
                         &mut mix_out,
                     );
@@ -665,8 +762,9 @@ impl LiveMixer {
                     let written_secs = frames_written as f64 / f64::from(SAMPLE_RATE);
                     let played_secs = (written_secs - sink.latency_secs()).max(0.0);
                     clock_writer.update(ClockAnchor {
-                        song_secs: start + played_secs,
+                        song_secs: start + played_secs * speed,
                         at: Instant::now(),
+                        speed,
                     });
                 }
                 if !stop_flag.load(Ordering::Relaxed) {
@@ -718,26 +816,54 @@ mod tests {
         let backing = vec![1000i16; CHUNK_SAMPLES];
         let stem = vec![2000i16; CHUNK_SAMPLES];
         let mut gains = [1.0f32];
+        let mut whammies = [WhammyDsp::new()];
         let mut clunk = ClunkSynth::default();
         let mut out = vec![0i16; CHUNK_SAMPLES];
 
         // Ramp down from 1.0 toward 0.0 over 480 frames (10 ms of a 15 ms ramp).
-        mix_chunk(&backing, &[(&stem, 0.0)], &mut gains, &mut clunk, &mut out);
+        mix_chunk(
+            &backing,
+            &[(&stem, 0.0, 0.0)],
+            &mut gains,
+            &mut whammies,
+            &mut clunk,
+            &mut out,
+        );
         // First sample should still be close to 3000, last sample well on its way down to 1000.
         assert!(out[0] > 2900);
         assert!(out[CHUNK_SAMPLES - 1] < 1800 && out[CHUNK_SAMPLES - 1] > 1500);
         assert!(gains[0] > 0.30 && gains[0] < 0.36);
 
         // One more chunk completes the ramp cleanly to exact backing-only level (1000).
-        mix_chunk(&backing, &[(&stem, 0.0)], &mut gains, &mut clunk, &mut out);
+        mix_chunk(
+            &backing,
+            &[(&stem, 0.0, 0.0)],
+            &mut gains,
+            &mut whammies,
+            &mut clunk,
+            &mut out,
+        );
         assert_eq!(gains[0], 0.0);
         assert_eq!(out[CHUNK_SAMPLES - 1], 1000);
 
         // Triggering the muted-string clunk adds audible non-zero perturbation that decays cleanly.
         clunk.trigger();
         let silent = vec![0i16; CHUNK_SAMPLES];
-        mix_chunk(&silent, &[], &mut [], &mut clunk, &mut out);
+        mix_chunk(&silent, &[], &mut [], &mut [], &mut clunk, &mut out);
         let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(peak > 500, "clunk peak too quiet: {peak}");
+
+        // Whammy DSP modulates pitch cleanly when engaged and stays bit-exact dry when idle.
+        let mut dsp = WhammyDsp::new();
+        assert_eq!(dsp.process([1234.0, -567.0], 0.0), [1234.0, -567.0]);
+        let mut changed = false;
+        for f in 0..960 {
+            let s = (f as f32 * 0.08).sin() * 10_000.0;
+            let wet = dsp.process([s, s], 0.85);
+            if (wet[0] - s).abs() > 100.0 {
+                changed = true;
+            }
+        }
+        assert!(changed, "whammy DSP should pitch-modulate active signal");
     }
 }

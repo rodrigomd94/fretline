@@ -1,7 +1,7 @@
 # Backlog
 
-- Low priority: Let players slow down a practice loop to learn a riff, then
-  retry it at full speed. Keep the audio and note highway in sync.
-- Let P2 opt into playing from an attached terminal, keeping display-only as
-  the default. Test over a LAN with shared room audio; on disconnect, release
-  held frets and return P2 to the host without resetting the score.
+All previously tracked backlog items (slow-down practice with synced audio/highway and opt-in interactive P2 over `fretline attach --play`) have been implemented!
+
+## Future ideas (unscheduled)
+- Hardware verification of Raspberry Pi 4B playability at 30/60 FPS with USB/Bluetooth guitars.
+- Optional custom `song.ini` HOPO threshold overrides (`hopo_frequency` / `eighthnote_hopo`).

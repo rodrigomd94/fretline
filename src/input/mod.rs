@@ -18,7 +18,7 @@ use nix::{
 };
 use std::{
     io::{self, IsTerminal},
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd},
     time::{Duration, Instant},
 };
 
@@ -198,6 +198,14 @@ impl Inputs {
 
     pub fn whammy(&self) -> Option<u8> {
         self.guitar.as_ref().and_then(Guitar::mapped_whammy)
+    }
+
+    pub fn has_keyboard(&self) -> bool {
+        self.keyboard.is_some()
+    }
+
+    pub fn wake_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.guitar.as_ref().and_then(Guitar::wake_fd)
     }
 
     pub fn binding_rows(&self) -> Option<Vec<(String, String)>> {
