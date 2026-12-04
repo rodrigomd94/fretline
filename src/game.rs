@@ -178,6 +178,8 @@ pub struct Game {
     pub stem_muted: bool,
     miss_events: u64,
     wrong_strum_events: u64,
+    pub hit_offsets_ms: Vec<i16>,
+    pub note_results: Vec<(f64, bool)>,
 }
 
 pub struct RockMeter {
@@ -487,6 +489,7 @@ impl Game {
             self.last_expired = Some(self.next);
             self.next += 1;
             self.misses += 1;
+            self.note_results.push((n.at, false));
             if let Some(phrase) = n.star {
                 self.power.broken.insert(phrase.id);
             }
@@ -584,6 +587,8 @@ impl Game {
                 self.power.collected_at = Some(now);
             }
             let err_ms = ((now - n.at) * 1000.).round() as i32;
+            self.hit_offsets_ms.push(err_ms.clamp(-100, 100) as i16);
+            self.note_results.push((n.at, true));
             if err_ms.abs() <= 25 {
                 self.perfect_hits += 1;
             } else if err_ms < 0 {

@@ -4,7 +4,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
 };
 
 const FORMATS: [&str; 5] = ["opus", "ogg", "mp3", "wav", "flac"];
@@ -26,6 +26,142 @@ pub fn has_playable_audio<'a>(names: impl IntoIterator<Item = &'a str>) -> bool 
     names
         .into_iter()
         .any(|name| is_supported_audio_stem(name).is_some_and(|(stem, _)| stem != "crowd"))
+}
+
+pub fn discover_preview_file(dir: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if !stem.eq_ignore_ascii_case("preview") {
+            continue;
+        }
+        let Some(rank) = FORMATS.iter().position(|&s| s.eq_ignore_ascii_case(ext)) else {
+            continue;
+        };
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file())
+            || (entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_file());
+        if !is_file {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| (rank, &name) < (b.0, &b.1)) {
+            best = Some((rank, name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[derive(Default)]
+pub struct PreviewPlayer {
+    child: Option<Child>,
+}
+
+impl PreviewPlayer {
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn is_playing(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                self.child = None;
+                false
+            }
+            Ok(None) => true,
+        }
+    }
+
+    pub fn start_local(&mut self, dir: &Path, preview_start_ms: Option<u64>) {
+        self.stop();
+        let mut cmd = Command::new("ffplay");
+        cmd.current_dir(dir)
+            .args([
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-nostats",
+                "-volume",
+                "65",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(preview_file) = discover_preview_file(dir) {
+            cmd.args([
+                "-t",
+                "20",
+                "-af",
+                "afade=t=in:d=0.6,afade=t=out:st=18:d=2",
+                &preview_file,
+            ]);
+        } else if let Ok(audio) = SongAudio::discover(dir) {
+            let start = preview_start_ms.map_or(20.0, |ms| ms as f64 / 1000.0);
+            let duration = 18.0;
+            if audio.stems.len() == 1 {
+                cmd.args([
+                    "-ss",
+                    &format!("{start:.3}"),
+                    "-t",
+                    &format!("{duration:.3}"),
+                    "-af",
+                    "afade=t=in:d=0.6,afade=t=out:st=16:d=2",
+                    &audio.stems[0].1,
+                ]);
+            } else {
+                let files: Vec<String> = audio.stems.iter().map(|(_, f)| f.clone()).collect();
+                let mut graph = SongAudio::lavfi_graph(&files, start, Some(start + duration), 1.0);
+                graph.push_str(",afade=t=in:d=0.6,afade=t=out:st=16:d=2");
+                cmd.args(["-f", "lavfi", &graph]);
+            }
+        } else {
+            return;
+        }
+        self.child = cmd.spawn().ok();
+    }
+
+    pub fn start_remote(&mut self, url: &str, preview_start_ms: Option<u64>) {
+        self.stop();
+        let start = preview_start_ms.map_or(20.0, |ms| ms as f64 / 1000.0);
+        let mut cmd = Command::new("ffplay");
+        cmd.args([
+            "-nodisp",
+            "-autoexit",
+            "-loglevel",
+            "quiet",
+            "-nostats",
+            "-volume",
+            "65",
+            "-ss",
+            &format!("{start:.3}"),
+            "-t",
+            "18",
+            "-af",
+            "afade=t=in:d=0.6,afade=t=out:st=16:d=2",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        self.child = cmd.spawn().ok();
+    }
+}
+
+impl Drop for PreviewPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 pub struct SongAudio {

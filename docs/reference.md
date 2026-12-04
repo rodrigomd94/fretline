@@ -36,13 +36,26 @@ countdown plays before the song resumes at the original position with its
 original score. Using practice or slow-down makes that run ineligible for a
 personal best.
 
-### Library shortcuts
+### Library shortcuts, audio previews & setlists
 
-In `fretline browse`, press `/` to search, `F2` for Settings (including
-multi-folder local libraries + remote song server), `F3` to cycle filters
-(`All` / `Playable` / `Favorites`), `F5` to jump to a random playable song,
-`F6` to toggle a favorite (`★`), and `F7` to cycle sort order
-(`Artist` / `Title` / `Favorites` / `Best Score`).
+In `fretline browse`, pausing on a playable song softly plays a faded audio
+preview (`preview.*` if present, otherwise an excerpt from `preview_start_time`
+in `song.ini`; toggleable in **Settings → Library audio preview**).
+
+- `/` — search artist or title
+- `F2` — Settings (themes, refresh rate, calibration, controller mappings,
+  library audio preview, highway audio visualizer, **Player profiles**, and
+  multi-folder local libraries + remote song server)
+- `F3` — cycle filters (`All` / `Playable` / `Favorites`)
+- `F4` — Couch co-op / **Battle (1v1 Score Tug-of-War)** (press `B` in setup to
+  toggle between Co-op Band and 1v1 Battle)
+- `F5` — jump to a random playable song
+- `F6` — toggle favorite (`★`, per active player profile)
+- `F7` — cycle sort order (`Artist` / `Title` / `Favorites` / `Best Score`)
+- `F8` / `Tab` — add/remove highlighted song in the **Setlist queue** (`[#1]`…)
+- `F9` — play the queued **Setlist** (or auto-generate a **Random 5-Song Setlist**
+  when the queue is empty) with a cumulative **Setlist Complete** card at the end
+- `F10` — clear the setlist queue
 
 ## Controllers
 
@@ -109,10 +122,15 @@ and rejected strums are counted separately.
   meter** in Settings if you want failure enabled. Practice and co-op never fail.
 
 Complete a solo song without practicing to compare it with your previous best.
-Records are separate by chart content, instrument, difficulty, mode, and scoring
-version. They live in `$XDG_DATA_HOME/fretline/records` (usually
-`~/.local/share/fretline/records`) and appear alongside charted difficulties in
-the library detail panel. Failed or interrupted runs don't save a record.
+Records (plus 20-point **PB pace ghost** checkpoints used to show live
+`PB +1,450` / `-320` deltas during replay) are separate by player profile,
+chart content, instrument, difficulty, mode, and scoring version. Default
+profile records live in `$XDG_DATA_HOME/fretline/records` (custom profiles under
+`$XDG_DATA_HOME/fretline/profiles/<profile>/records`). The Results card also
+displays an early/late **Timing Distribution** sparkline with mean offset and
+standard deviation, plus your **Weakest Section** with a one-key **`P` (Practice
+at 75%)** jump when chart sections are available. Failed or interrupted runs
+don't save a record.
 
 ## Song compatibility
 
@@ -162,6 +180,10 @@ cancels without saving. Recalibrate after switching audio devices.
 - **Themes & Stealth mode:** Switch between `Default`, `CRT Green`,
   `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` in **Settings → Theme**
   or via `--theme`.
+- **Live 8-band Audio EQ visualizer:** When using the native stem mixer on 80+
+  column terminals, a vertically centered 8-band Goertzel spectrum meter pulses
+  in real time on the right side of the highway (toggleable in **Settings →
+  Highway audio visualizer**, automatically hidden in Stealth theme).
 - **Asciinema `.cast` replays:** Pass `--record run.cast` to `play` or `preview`
   to record an asciinema v2 replay you can play back with `asciinema play run.cast`.
 - **Half-block album art:** If a local song folder contains `album.png`,

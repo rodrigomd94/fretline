@@ -21,6 +21,7 @@ pub struct StarPhrase {
 pub struct Metadata {
     pub name: Option<String>,
     pub artist: Option<String>,
+    pub preview_start_ms: Option<u64>,
 }
 
 impl Metadata {
@@ -31,6 +32,11 @@ impl Metadata {
                 self.name = Some(value.into());
             } else if key.eq_ignore_ascii_case("artist") {
                 self.artist = Some(value.into());
+            } else if key.eq_ignore_ascii_case("preview_start_time")
+                && let Ok(ms) = value.parse::<i64>()
+                && ms >= 0
+            {
+                self.preview_start_ms = Some(ms as u64);
             }
         }
     }

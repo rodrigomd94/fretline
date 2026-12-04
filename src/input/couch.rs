@@ -9,6 +9,29 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CouchKind {
+    #[default]
+    Coop,
+    Battle,
+}
+
+impl CouchKind {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Coop => Self::Battle,
+            Self::Battle => Self::Coop,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Coop => "Co-op (Band)",
+            Self::Battle => "Battle (1v1 Score Tug-of-War)",
+        }
+    }
+}
+
 pub struct CouchInputs {
     devices: Vec<Inputs>,
 }
@@ -85,6 +108,7 @@ impl CouchInputs {
         let mut seats = Vec::new();
         let mut picks = Vec::new();
         let mut cursor: usize = 0;
+        let mut kind = CouchKind::Coop;
         let mut redraw = true;
         let mut notice = "";
         let mut buf = String::with_capacity(1024);
@@ -107,7 +131,8 @@ impl CouchInputs {
                 buf.clear();
                 let _ = writeln!(
                     buf,
-                    "\x1b[HCOUCH CO-OP   ·   Optional P2: fretline attach --player 2 [--play]\x1b[K\n\x1b[K"
+                    "\x1b[HCOUCH MODE: {}   ·   B: switch mode   ·   Optional P2: fretline attach --player 2 [--play]\x1b[K\n\x1b[K",
+                    kind.label()
                 );
                 for (p, &id) in seats.iter().enumerate() {
                     let _ = writeln!(
@@ -146,7 +171,7 @@ impl CouchInputs {
                     }
                     let _ = writeln!(
                         buf,
-                        "F5: refresh mapped guitars   Esc/red: back\x1b[K\n{notice}\x1b[K"
+                        "B: toggle Co-op/Battle   F5: refresh mapped guitars   Esc/red: back\x1b[K\n{notice}\x1b[K"
                     );
                 } else {
                     let _ = writeln!(
@@ -254,6 +279,11 @@ impl CouchInputs {
                 }
             }
             match action {
+                Some((_, KeyCode::Char('b' | 'B'))) => {
+                    kind = kind.toggle();
+                    notice = "";
+                    redraw = true;
+                }
                 Some((_, KeyCode::F(5))) if claiming => {
                     self.refresh();
                     redraw = true;
@@ -292,6 +322,7 @@ impl CouchInputs {
                         return Ok(Some(Setup {
                             ids: [seats[0], seats[1]],
                             tracks: [tracks[picks[0]], tracks[picks[1]]],
+                            kind,
                         }));
                     }
                     redraw = true;
@@ -346,4 +377,5 @@ impl CouchInputs {
 pub struct Setup {
     ids: [usize; 2],
     pub tracks: [Selection; 2],
+    pub kind: CouchKind,
 }

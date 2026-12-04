@@ -1,6 +1,6 @@
 //! One player, two independent fret masks. Only read the focused terminal.
 pub mod couch;
-pub use couch::CouchInputs;
+pub use couch::{CouchInputs, CouchKind};
 
 use crate::{guitar::Guitar, instrument::FretMask};
 use crossterm::{

@@ -26,8 +26,9 @@ const CHUNK_SAMPLES: usize = CHUNK_FRAMES * CHANNELS;
 /// 15 ms linear fade step (720 frames) for click-free mute/unmute transitions.
 const RAMP_STEP: f32 = 1.0 / 720.0;
 const MAX_PLAYERS: usize = 2;
+pub const SPECTRUM_BANDS: usize = 8;
 
-/// Lock-free handle used by the gameplay loop to mute/unmute player stems and trigger miss SFX.
+/// Lock-free handle used by the gameplay loop to mute/unmute player stems, trigger miss SFX, and read live EQ bands.
 #[derive(Clone)]
 pub struct MixerControl {
     shared: Arc<MixerShared>,
@@ -36,6 +37,8 @@ pub struct MixerControl {
 struct MixerShared {
     muted: [AtomicBool; MAX_PLAYERS],
     whammy: [AtomicU8; MAX_PLAYERS],
+    spectrum: [AtomicU8; SPECTRUM_BANDS],
+    spectrum_active: bool,
     clunk_seq: AtomicU64,
     has_stem: [bool; MAX_PLAYERS],
     stem_mute_enabled: bool,
@@ -47,6 +50,8 @@ impl MixerControl {
             shared: Arc::new(MixerShared {
                 muted: [const { AtomicBool::new(false) }; MAX_PLAYERS],
                 whammy: [const { AtomicU8::new(0) }; MAX_PLAYERS],
+                spectrum: [const { AtomicU8::new(0) }; SPECTRUM_BANDS],
+                spectrum_active: false,
                 clunk_seq: AtomicU64::new(0),
                 has_stem: [false; MAX_PLAYERS],
                 stem_mute_enabled: false,
@@ -59,11 +64,23 @@ impl MixerControl {
             shared: Arc::new(MixerShared {
                 muted: [const { AtomicBool::new(false) }; MAX_PLAYERS],
                 whammy: [const { AtomicU8::new(0) }; MAX_PLAYERS],
+                spectrum: [const { AtomicU8::new(0) }; SPECTRUM_BANDS],
+                spectrum_active: true,
                 clunk_seq: AtomicU64::new(0),
                 has_stem,
                 stem_mute_enabled,
             }),
         }
+    }
+
+    #[inline]
+    pub fn spectrum(&self) -> Option<[u8; SPECTRUM_BANDS]> {
+        if !self.shared.spectrum_active {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            self.shared.spectrum[i].load(Ordering::Relaxed)
+        }))
     }
 
     #[inline]
@@ -88,6 +105,68 @@ impl MixerControl {
     #[inline]
     pub fn has_isolated_stem(&self, player: usize) -> bool {
         self.shared.stem_mute_enabled && self.shared.has_stem.get(player).copied().unwrap_or(false)
+    }
+}
+
+/// Lightweight 8-band Goertzel spectrum analyzer (~960 multiply-adds per 10 ms chunk).
+struct SpectrumAnalyzer {
+    coeffs: [f32; SPECTRUM_BANDS],
+    smoothed: [f32; SPECTRUM_BANDS],
+}
+
+impl SpectrumAnalyzer {
+    // Musical octave-spaced target frequencies (Hz) analyzed at 24 kHz (2:1 decimated mono).
+    const FREQS: [f32; SPECTRUM_BANDS] =
+        [80.0, 180.0, 360.0, 720.0, 1400.0, 2800.0, 5200.0, 8500.0];
+    const BOOST: [f32; SPECTRUM_BANDS] = [1.0, 1.15, 1.35, 1.6, 1.9, 2.4, 3.0, 3.8];
+
+    fn new() -> Self {
+        let rate = SAMPLE_RATE as f32 * 0.5; // 24 kHz mono decimated
+        let mut coeffs = [0.0f32; SPECTRUM_BANDS];
+        for (i, &freq) in Self::FREQS.iter().enumerate() {
+            let omega = std::f32::consts::TAU * freq / rate;
+            coeffs[i] = 2.0 * omega.cos();
+        }
+        Self {
+            coeffs,
+            smoothed: [0.0; SPECTRUM_BANDS],
+        }
+    }
+
+    fn analyze(&mut self, stereo_pcm: &[i16]) -> [u8; SPECTRUM_BANDS] {
+        // Decimate stereo 48 kHz -> mono 24 kHz (step by 2 stereo frames = 4 samples).
+        let n = stereo_pcm.len() / (CHANNELS * 2);
+        if n == 0 {
+            return [0; SPECTRUM_BANDS];
+        }
+        let inv_n = 1.0 / (n as f32 * 32768.0);
+        let mut out = [0u8; SPECTRUM_BANDS];
+        for b in 0..SPECTRUM_BANDS {
+            let coeff = self.coeffs[b];
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for f in 0..n {
+                let idx = f * 4;
+                let sample = (f32::from(stereo_pcm[idx]) + f32::from(stereo_pcm[idx + 1])) * 0.5;
+                let s0 = sample + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            let mag = power.sqrt() * inv_n * Self::BOOST[b];
+            // Log-compressed perceptual 0..100 level so quiet passages still pulse gently.
+            let db_level = (1.0 + mag * 14.0).ln() / (1.0f32 + 14.0).ln();
+            let target = (db_level * 100.0).clamp(0.0, 100.0);
+            let prev = self.smoothed[b];
+            let next = if target > prev {
+                prev + (target - prev) * 0.65
+            } else {
+                prev * 0.80 + target * 0.20
+            };
+            self.smoothed[b] = next;
+            out[b] = next.round().clamp(0.0, 100.0) as u8;
+        }
+        out
     }
 }
 
@@ -702,6 +781,7 @@ impl LiveMixer {
                 (0..stem_pipes.len()).map(|_| WhammyDsp::new()).collect();
             let mut mix_out = vec![0i16; CHUNK_SAMPLES];
             let mut clunk = ClunkSynth::default();
+            let mut spectrum = SpectrumAnalyzer::new();
             let mut last_clunk = shared.clunk_seq.load(Ordering::Relaxed);
             let mut frames_written: u64 = 0;
 
@@ -757,6 +837,10 @@ impl LiveMixer {
                         &mut clunk,
                         &mut mix_out,
                     );
+                    let bands = spectrum.analyze(&mix_out);
+                    for (slot, level) in shared.spectrum.iter().zip(bands) {
+                        slot.store(level, Ordering::Relaxed);
+                    }
                     sink.write(&mix_out)?;
                     frames_written += CHUNK_FRAMES as u64;
                     let written_secs = frames_written as f64 / f64::from(SAMPLE_RATE);
@@ -865,5 +949,40 @@ mod tests {
             }
         }
         assert!(changed, "whammy DSP should pitch-modulate active signal");
+    }
+
+    #[test]
+    fn spectrum_analyzer_detects_low_vs_high_frequency_energy() {
+        let mut analyzer = SpectrumAnalyzer::new();
+        let make_sine = |freq: f32| -> Vec<i16> {
+            let mut buf = vec![0i16; CHUNK_SAMPLES];
+            for i in 0..CHUNK_FRAMES {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let s = ((std::f32::consts::TAU * freq * t).sin() * 18_000.0) as i16;
+                buf[i * 2] = s;
+                buf[i * 2 + 1] = s;
+            }
+            buf
+        };
+        let low = make_sine(180.0);
+        let mut low_bands = [0u8; SPECTRUM_BANDS];
+        for _ in 0..4 {
+            low_bands = analyzer.analyze(&low);
+        }
+        assert!(
+            low_bands[1] > low_bands[6],
+            "expected 180 Hz energy in band 1 > band 6: {low_bands:?}"
+        );
+
+        let mut analyzer_hi = SpectrumAnalyzer::new();
+        let high = make_sine(5200.0);
+        let mut hi_bands = [0u8; SPECTRUM_BANDS];
+        for _ in 0..4 {
+            hi_bands = analyzer_hi.analyze(&high);
+        }
+        assert!(
+            hi_bands[6] > hi_bands[1],
+            "expected 5200 Hz energy in band 6 > band 1: {hi_bands:?}"
+        );
     }
 }

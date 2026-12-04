@@ -150,11 +150,122 @@ pub fn sources_summary(libs: &[LocalLibrary], server: Option<&str>, server_on: b
     }
 }
 
+pub const DEFAULT_PROFILE: &str = "Default";
+
+fn profile_slug(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn validate_profile_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Profile name cannot be empty.".into());
+    }
+    if name.chars().count() > 24 {
+        return Err("Profile name must be 24 characters or fewer.".into());
+    }
+    if name.eq_ignore_ascii_case(DEFAULT_PROFILE) {
+        return Err("Default profile already exists.".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return Err("Use letters, numbers, spaces, '-' or '_'.".into());
+    }
+    let slug = profile_slug(name);
+    if slug.is_empty() || slug.chars().all(|c| c == '_') {
+        return Err("Profile name needs at least one letter or digit.".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn saved_profiles_in(root: &Path) -> Result<Vec<String>, String> {
+    let mut profiles = vec![DEFAULT_PROFILE.to_owned()];
+    match fs::read_to_string(root.join("profiles.json")) {
+        Ok(raw) => {
+            let custom: Vec<String> =
+                serde_json::from_str(&raw).map_err(|e| format!("Invalid profiles.json: {e}"))?;
+            for name in custom {
+                if !name.eq_ignore_ascii_case(DEFAULT_PROFILE)
+                    && !profiles.iter().any(|p| p.eq_ignore_ascii_case(&name))
+                {
+                    profiles.push(name);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(profiles)
+}
+
+fn save_profiles_in(root: &Path, profiles: &[String]) -> Result<(), String> {
+    let custom: Vec<&String> = profiles
+        .iter()
+        .filter(|p| !p.eq_ignore_ascii_case(DEFAULT_PROFILE))
+        .collect();
+    let json = serde_json::to_string_pretty(&custom).map_err(|e| e.to_string())?;
+    crate::atomic_write(&root.join("profiles.json"), json.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn active_profile_in(root: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(root.join("active_profile")) else {
+        return DEFAULT_PROFILE.to_owned();
+    };
+    let name = raw.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(DEFAULT_PROFILE) {
+        return DEFAULT_PROFILE.to_owned();
+    }
+    let profiles = saved_profiles_in(root).unwrap_or_default();
+    profiles
+        .into_iter()
+        .find(|p| p.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_owned())
+}
+
+fn save_active_profile_in(root: &Path, name: &str) -> Result<(), String> {
+    crate::atomic_write(&root.join("active_profile"), name.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn active_profile() -> String {
+    let Some(root) = crate::config_dir() else {
+        return DEFAULT_PROFILE.to_owned();
+    };
+    active_profile_in(&root)
+}
+
+pub fn active_profile_slug() -> Option<String> {
+    let name = active_profile();
+    if name.eq_ignore_ascii_case(DEFAULT_PROFILE) {
+        None
+    } else {
+        Some(profile_slug(&name))
+    }
+}
+
+fn favorites_path(root: &Path, slug: Option<&str>) -> PathBuf {
+    match slug {
+        Some(s) => root.join("profiles").join(s).join("favorites.json"),
+        None => root.join("favorites.json"),
+    }
+}
+
 pub fn saved_favorites() -> Result<BTreeSet<String>, String> {
     let Some(root) = crate::config_dir() else {
         return Ok(BTreeSet::new());
     };
-    match fs::read_to_string(root.join("favorites.json")) {
+    let slug = active_profile_slug();
+    match fs::read_to_string(favorites_path(&root, slug.as_deref())) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("Invalid favorites.json: {e}")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(e.to_string()),
@@ -163,8 +274,56 @@ pub fn saved_favorites() -> Result<BTreeSet<String>, String> {
 
 pub fn save_favorites(favs: &BTreeSet<String>) -> Result<(), String> {
     let root = crate::config_dir().ok_or("No config directory")?;
+    let slug = active_profile_slug();
     let json = serde_json::to_string_pretty(favs).map_err(|e| e.to_string())?;
-    crate::atomic_write(&root.join("favorites.json"), json.as_bytes()).map_err(|e| e.to_string())
+    crate::atomic_write(&favorites_path(&root, slug.as_deref()), json.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+pub fn preview_audio_enabled() -> Result<bool, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(true);
+    };
+    match fs::read_to_string(root.join("library_preview_audio")) {
+        Ok(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid saved library_preview_audio setting".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_preview_audio(enabled: bool) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    crate::atomic_write(
+        &root.join("library_preview_audio"),
+        enabled.to_string().as_bytes(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn visualizer_enabled() -> Result<bool, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(true);
+    };
+    match fs::read_to_string(root.join("audio_visualizer")) {
+        Ok(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid saved audio_visualizer setting".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_visualizer(enabled: bool) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    crate::atomic_write(
+        &root.join("audio_visualizer"),
+        enabled.to_string().as_bytes(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn parse_fps(raw: &str) -> Result<u16, String> {
@@ -748,8 +907,202 @@ fn libraries_menu(inputs: &mut Inputs) -> Result<(String, bool), String> {
     }
 }
 
+fn edit_profile_name(inputs: &mut Inputs) -> Result<Option<String>, String> {
+    let mut value = String::new();
+    let mut message = String::new();
+    let mut redraw = true;
+    loop {
+        if redraw {
+            let mut out = io::stdout().lock();
+            write!(
+                out,
+                "\x1b[HNEW PLAYER PROFILE\x1b[K\n\x1b[K\nProfile name: {value}▏\x1b[K\n\x1b[K\nEnter: create   Esc: cancel\x1b[K\n{message}\x1b[K\x1b[J"
+            )
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
+        let batch = inputs
+            .events(true, |_, _, _, _| {})
+            .map_err(|e| e.to_string())?;
+        if inputs.quit {
+            return Ok(None);
+        }
+        if batch.resized {
+            redraw = true;
+        }
+        for key in batch.keys {
+            match key {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char(c) if !c.is_control() && value.chars().count() < 24 => value.push(c),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Enter => match validate_profile_name(&value) {
+                    Ok(valid) => return Ok(Some(valid)),
+                    Err(e) => message = e,
+                },
+                _ => continue,
+            }
+            redraw = true;
+        }
+        if !redraw {
+            inputs.wait(None);
+        }
+    }
+}
+
+fn profiles_menu(inputs: &mut Inputs) -> Result<(String, bool), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    let mut profiles = saved_profiles_in(&root)?;
+    let mut active = active_profile_in(&root);
+    let mut row = profiles
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(&active))
+        .unwrap_or(0);
+    let mut changed = false;
+    let mut status = String::new();
+    let mut redraw = true;
+    let mut screen = String::with_capacity(1024);
+    loop {
+        let add_row = profiles.len();
+        let back_row = profiles.len() + 1;
+        let total = profiles.len() + 2;
+        if row >= total {
+            row = total - 1;
+        }
+        if redraw {
+            screen.clear();
+            screen.push_str("\x1b[HFRETLINE / PLAYER PROFILES\x1b[K\n\x1b[K\n");
+            screen.push_str(
+                "Each profile keeps its own personal bests, PB ghosts, and favorites.\x1b[K\n\x1b[K\n",
+            );
+            for (i, name) in profiles.iter().enumerate() {
+                let mark = if name.eq_ignore_ascii_case(&active) {
+                    "[ACTIVE]"
+                } else {
+                    "        "
+                };
+                let _ = writeln!(
+                    screen,
+                    "{} {mark} {name}\x1b[K",
+                    if i == row { "▶" } else { " " }
+                );
+            }
+            let _ = writeln!(
+                screen,
+                "{} + Create new profile...\x1b[K",
+                if row == add_row { "▶" } else { " " }
+            );
+            let _ = writeln!(
+                screen,
+                "{} Back to settings\x1b[K",
+                if row == back_row { "▶" } else { " " }
+            );
+            let _ = write!(
+                screen,
+                "\x1b[K\n{status}\x1b[K\n↑↓/strum: move   Enter/green: switch   A: new   D: delete custom   Esc/red: back\x1b[K\x1b[J"
+            );
+            let mut out = io::stdout().lock();
+            out.write_all(screen.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
+        let mut actions = Vec::new();
+        let batch = inputs
+            .events(true, |_, before, held, dir| {
+                let press = held.rising_edges(before);
+                if let Some(d) = dir {
+                    actions.push(if d { KeyCode::Down } else { KeyCode::Up });
+                } else if press.contains(FretMask::RED) {
+                    actions.push(KeyCode::Esc);
+                } else if press.contains(FretMask::GREEN) {
+                    actions.push(KeyCode::Enter);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if inputs.quit || batch.start_pressed {
+            return Ok((format!("Active profile: {active}"), changed));
+        }
+        if batch.resized {
+            redraw = true;
+        }
+        for k in actions.into_iter().chain(batch.keys) {
+            match k {
+                KeyCode::Up => row = (row + total - 1) % total,
+                KeyCode::Down => row = (row + 1) % total,
+                KeyCode::Esc => return Ok((format!("Active profile: {active}"), changed)),
+                KeyCode::Char('a' | 'A') => {
+                    if let Some(name) = edit_profile_name(inputs)? {
+                        if profiles.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                            status = format!("Profile '{name}' already exists.");
+                        } else {
+                            profiles.push(name.clone());
+                            save_profiles_in(&root, &profiles)?;
+                            active = name.clone();
+                            save_active_profile_in(&root, &active)?;
+                            row = profiles.len() - 1;
+                            changed = true;
+                            status = format!("Created and switched to profile '{name}'.");
+                        }
+                    }
+                }
+                KeyCode::Char('d' | 'D') | KeyCode::Delete if row < profiles.len() => {
+                    if row == 0 {
+                        status = "Cannot delete the Default profile.".into();
+                    } else {
+                        let removed = profiles.remove(row);
+                        save_profiles_in(&root, &profiles)?;
+                        if active.eq_ignore_ascii_case(&removed) {
+                            active = DEFAULT_PROFILE.to_owned();
+                            save_active_profile_in(&root, &active)?;
+                            changed = true;
+                        }
+                        status = format!("Removed profile '{removed}' from list.");
+                    }
+                }
+                KeyCode::Enter => {
+                    if row < profiles.len() {
+                        let picked = profiles[row].clone();
+                        if !picked.eq_ignore_ascii_case(&active) {
+                            active = picked.clone();
+                            save_active_profile_in(&root, &active)?;
+                            changed = true;
+                        }
+                        status = format!("Switched to profile '{active}'.");
+                    } else if row == add_row {
+                        if let Some(name) = edit_profile_name(inputs)? {
+                            if profiles.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                                status = format!("Profile '{name}' already exists.");
+                            } else {
+                                profiles.push(name.clone());
+                                save_profiles_in(&root, &profiles)?;
+                                active = name.clone();
+                                save_active_profile_in(&root, &active)?;
+                                row = profiles.len() - 1;
+                                changed = true;
+                                status = format!("Created and switched to profile '{name}'.");
+                            }
+                        }
+                    } else {
+                        return Ok((format!("Active profile: {active}"), changed));
+                    }
+                }
+                _ => continue,
+            }
+            redraw = true;
+        }
+        if !redraw {
+            inputs.wait(None);
+        }
+    }
+}
+
 pub struct SettingsOutcome {
     pub sources_changed: bool,
+    pub profile_changed: bool,
+    pub preview_audio: bool,
     pub mode: Mode,
     pub theme: Theme,
 }
@@ -759,6 +1112,9 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
     let mut current_mode = mode()?;
     let mut current_theme = saved_theme()?;
     let mut failure = fail_enabled()?;
+    let mut preview_audio = preview_audio_enabled()?;
+    let mut visualizer = visualizer_enabled()?;
+    let mut profile = active_profile();
     let mut libs = saved_libraries()?;
     let mut server = crate::remote::saved()?;
     let mut srv_on = server_enabled()?;
@@ -767,8 +1123,9 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
     let theme_env = std::env::var_os("FRETLINE_THEME").is_some();
     let offset_env = std::env::var("FRETLINE_OFFSET_MS").ok();
     let mut sources_changed = false;
+    let mut profile_changed = false;
 
-    const ITEM_COUNT: usize = 8;
+    const ITEM_COUNT: usize = 11;
     let mut row = 0usize;
     let mut status = String::new();
     let mut redraw = true;
@@ -803,6 +1160,15 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 "Fail on empty rock meter: {}",
                 if failure { "ON" } else { "OFF" }
             );
+            let preview_label = format!(
+                "Library audio preview: {}",
+                if preview_audio { "ON" } else { "OFF" }
+            );
+            let vis_label = format!(
+                "Highway audio visualizer: {}",
+                if visualizer { "ON" } else { "OFF" }
+            );
+            let profile_label = format!("Player profile: {profile}");
             let sources_label = format!(
                 "Song libraries & server: {}",
                 sources_summary(&libs, server.as_deref(), srv_on)
@@ -814,6 +1180,9 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 "Controller mappings",
                 mode_label.as_str(),
                 fail_label.as_str(),
+                preview_label.as_str(),
+                vis_label.as_str(),
+                profile_label.as_str(),
                 sources_label.as_str(),
                 "Back to library",
             ]
@@ -849,6 +1218,8 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
         if inputs.quit || batch.start_pressed {
             return Ok(SettingsOutcome {
                 sources_changed,
+                profile_changed,
+                preview_audio,
                 mode: current_mode,
                 theme: active_theme,
             });
@@ -863,6 +1234,8 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 KeyCode::Esc | KeyCode::F(2) => {
                     return Ok(SettingsOutcome {
                         sources_changed,
+                        profile_changed,
+                        preview_audio,
                         mode: current_mode,
                         theme: theme().unwrap_or(current_theme),
                     });
@@ -904,6 +1277,30 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                         status = "Song failure setting saved.".into();
                     }
                     6 => {
+                        preview_audio = !preview_audio;
+                        save_preview_audio(preview_audio)?;
+                        status = format!(
+                            "Library audio preview {}.",
+                            if preview_audio { "enabled" } else { "disabled" }
+                        );
+                    }
+                    7 => {
+                        visualizer = !visualizer;
+                        save_visualizer(visualizer)?;
+                        status = format!(
+                            "Highway audio visualizer {}.",
+                            if visualizer { "enabled" } else { "disabled" }
+                        );
+                    }
+                    8 => {
+                        let (msg, changed) = profiles_menu(inputs)?;
+                        status = msg;
+                        if changed {
+                            profile = active_profile();
+                            profile_changed = true;
+                        }
+                    }
+                    9 => {
                         let (msg, changed) = libraries_menu(inputs)?;
                         status = msg;
                         if changed {
@@ -916,6 +1313,8 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                     _ => {
                         return Ok(SettingsOutcome {
                             sources_changed,
+                            profile_changed,
+                            preview_audio,
                             mode: current_mode,
                             theme: theme().unwrap_or(current_theme),
                         });
@@ -928,6 +1327,8 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
         if inputs.quit {
             return Ok(SettingsOutcome {
                 sources_changed,
+                profile_changed,
+                preview_audio,
                 mode: current_mode,
                 theme: theme().unwrap_or(current_theme),
             });
@@ -999,5 +1400,28 @@ mod tests {
             sources_summary(&[], Some("http://127.0.0.1:8787"), true),
             "server only"
         );
+    }
+
+    #[test]
+    fn profiles_validate_persist_and_isolate_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        assert_eq!(active_profile_in(cfg), DEFAULT_PROFILE);
+        assert_eq!(saved_profiles_in(cfg).unwrap(), vec!["Default"]);
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("default").is_err());
+        assert!(validate_profile_name("../bad").is_err());
+        assert_eq!(validate_profile_name("  Guest 1 ").unwrap(), "Guest 1");
+
+        let list = vec!["Default".into(), "Guest 1".into()];
+        save_profiles_in(cfg, &list).unwrap();
+        save_active_profile_in(cfg, "Guest 1").unwrap();
+        assert_eq!(saved_profiles_in(cfg).unwrap(), list);
+        assert_eq!(active_profile_in(cfg), "Guest 1");
+        assert_eq!(
+            favorites_path(cfg, Some(&profile_slug("Guest 1"))),
+            cfg.join("profiles/guest_1/favorites.json")
+        );
+        assert_eq!(favorites_path(cfg, None), cfg.join("favorites.json"));
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     audio::SongAudio,
     chart::timeline,
     game::{Game, Mode, Note},
-    input::{CouchInputs, Inputs, wait_slice},
+    input::{CouchInputs, CouchKind, Inputs, wait_slice},
     instrument::{FretMask, Selection},
     playback::{ClockAnchor, PlaybackTick, Stop, playback},
     theme::Theme,
@@ -57,20 +57,49 @@ fn band(players: &[Player; 2]) -> u64 {
     players[0].game.score + players[1].game.score
 }
 
+fn battle_bar(p1: u64, p2: u64) -> String {
+    let diff = p1 as i64 - p2 as i64;
+    let scale = (p1.max(p2) / 4).max(1000) as f64;
+    let norm = (diff as f64 / scale).clamp(-1.0, 1.0);
+    // 11 slots: 0..=10, where 5 is center, 0 is full P1 lead, 10 is full P2 lead.
+    let marker = (5.0 - norm * 5.0).round().clamp(0.0, 10.0) as usize;
+    let mut bar = String::with_capacity(32);
+    bar.push_str("P1 ◀");
+    for slot in 0..11 {
+        if slot == marker {
+            bar.push('●');
+        } else if slot == 5 {
+            bar.push('│');
+        } else {
+            bar.push('━');
+        }
+    }
+    bar.push_str("▶ P2  ");
+    if diff > 0 {
+        let _ = write!(bar, "P1 +{}", crate::results::format_commas(diff as u64));
+    } else if diff < 0 {
+        let _ = write!(bar, "P2 +{}", crate::results::format_commas((-diff) as u64));
+    } else {
+        bar.push_str("TIE");
+    }
+    bar
+}
+
 pub fn play_couch(
     dir: &Path,
     stream: Option<&str>,
     choices: &[Selection],
     inputs: &mut Inputs,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<String>, String> {
     let mut display = crate::attach::Host::open().ok();
     CouchInputs::session(inputs, |pool| {
         let Some(setup) = pool.setup(choices, display.as_mut())? else {
             return Ok(None);
         };
         let tracks = setup.tracks;
+        let kind = setup.kind;
         pool.play(setup, |devices, names| {
-            run(dir, stream, tracks, devices, names, display.as_mut())
+            run(dir, stream, tracks, kind, devices, names, display.as_mut())
         })
     })
 }
@@ -79,10 +108,11 @@ fn run(
     dir: &Path,
     stream: Option<&str>,
     choices: [Selection; 2],
+    kind: CouchKind,
     devices: &mut [Inputs; 2],
     names: [String; 2],
     mut display: Option<&mut crate::attach::Host>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<String>, String> {
     if !fits(devices[0].terminal_size()) {
         return Err(
             "Enlarge the terminal to at least 72 columns × 12 rows for both highways.".into(),
@@ -229,6 +259,7 @@ fn run(
                     rate,
                     color,
                     theme,
+                    kind,
                     remote_play,
                 };
                 let attached = display.as_mut().is_some_and(|d| {
@@ -283,7 +314,47 @@ fn run(
         p.game.advance(&p.notes, f64::INFINITY);
     }
     let total = band(&players);
-    println!("\x1b[2J\x1b[HCOUCH CO-OP / RESULTS   Band score: {total}\n");
+    let p1s = players[0].game.score;
+    let p2s = players[1].game.score;
+    let (banner, summary) = match kind {
+        CouchKind::Coop => (
+            format!(
+                "COUCH CO-OP / RESULTS   Band score: {}",
+                crate::results::format_commas(total)
+            ),
+            format!("Band score: {}", crate::results::format_commas(total)),
+        ),
+        CouchKind::Battle => {
+            let verdict = if p1s > p2s {
+                format!(
+                    "★ P1 WINS BY {} PTS! ★",
+                    crate::results::format_commas(p1s - p2s)
+                )
+            } else if p2s > p1s {
+                format!(
+                    "★ P2 WINS BY {} PTS! ★",
+                    crate::results::format_commas(p2s - p1s)
+                )
+            } else {
+                "★ DEAD HEAT — TIE! ★".into()
+            };
+            let short = if p1s > p2s {
+                format!(
+                    "Battle: P1 wins (+{})",
+                    crate::results::format_commas(p1s - p2s)
+                )
+            } else if p2s > p1s {
+                format!(
+                    "Battle: P2 wins (+{})",
+                    crate::results::format_commas(p2s - p1s)
+                )
+            } else {
+                format!("Battle: Tie ({})", crate::results::format_commas(p1s))
+            };
+            (format!("COUCH BATTLE / RESULTS   {verdict}"), short)
+        }
+    };
+    println!("\x1b[2J\x1b[H{banner}\n");
     for (i, p) in players.iter().enumerate() {
         let g = &p.game;
         println!(
@@ -291,7 +362,7 @@ fn run(
             i + 1,
             p.device,
             p.choice,
-            g.score,
+            crate::results::format_commas(g.score),
             g.hits,
             g.hits + g.misses,
             g.best_combo
@@ -299,11 +370,11 @@ fn run(
     }
     println!("Enter/green or Esc/red: library   ·   No solo records saved");
     let result = format!(
-        "\x1b[2J\x1b[HP2 RESULTS: {} pts   Band score: {total}",
-        players[1].game.score
+        "\x1b[2J\x1b[H{banner}\nP2: {} pts",
+        crate::results::format_commas(p2s)
     );
     confirm(devices, false, display, result.as_bytes())?;
-    Ok(Some(total))
+    Ok(Some(summary))
 }
 
 fn confirm(
@@ -358,6 +429,7 @@ struct CouchFrame<'a> {
     rate: u8,
     color: bool,
     theme: Theme,
+    kind: CouchKind,
     remote_play: bool,
 }
 
@@ -376,15 +448,27 @@ impl CouchFrame<'_> {
             rate,
             color,
             theme,
+            kind,
             remote_play,
         } = *self;
         buf.panel_line.clear();
-        let _ = write!(
-            buf.panel_line,
-            "COUCH CO-OP / {}  Band: {}  {now:.2}s  P/Esc: pause",
-            players[0].game.mode.name(),
-            band(players)
-        );
+        match kind {
+            CouchKind::Coop => {
+                let _ = write!(
+                    buf.panel_line,
+                    "COUCH CO-OP / {}  Band: {}  {now:.2}s  P/Esc: pause",
+                    players[0].game.mode.name(),
+                    band(players)
+                );
+            }
+            CouchKind::Battle => {
+                let _ = write!(
+                    buf.panel_line,
+                    "BATTLE  {}  {now:.2}s  P/Esc: pause",
+                    battle_bar(players[0].game.score, players[1].game.score)
+                );
+            }
+        }
         out.write_all(b"\x1b[H")?;
         write_truncated(out, &buf.panel_line, usize::from(w))?;
         out.write_all(b"\x1b[K")?;
@@ -425,6 +509,7 @@ impl CouchFrame<'_> {
                     held,
                     hint: "",
                     whammy,
+                    pb_delta: None,
                 }),
                 BoardLayout {
                     color,
@@ -433,6 +518,8 @@ impl CouchFrame<'_> {
                     count,
                     pad: 0,
                     side: false,
+                    columns: 0,
+                    spectrum: None,
                 },
             )?;
             for (j, row) in rows_buf.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -524,6 +611,7 @@ mod tests {
             rate: 20,
             color: false,
             theme: Theme::Default,
+            kind: CouchKind::Coop,
             remote_play: false,
         };
         frame
@@ -547,5 +635,17 @@ mod tests {
             assert_eq!(single.contains("Rhythm Guitar"), i == 1);
             assert!(single.contains("Band: 150"));
         }
+
+        // Battle mode draws a tug-of-war lead bar in the header.
+        let battle_frame = CouchFrame {
+            kind: CouchKind::Battle,
+            ..frame
+        };
+        let mut battle_out = Vec::new();
+        battle_frame
+            .draw(&mut battle_out, &mut scratch, MIN_SIZE, None)
+            .unwrap();
+        let battle_screen = String::from_utf8(battle_out).unwrap();
+        assert!(battle_screen.contains("BATTLE") && battle_screen.contains("P2 +50"));
     }
 }

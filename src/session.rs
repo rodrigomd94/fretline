@@ -19,7 +19,7 @@ use crate::{
     playback::{DirectScreen, PlaybackTick, Stop, playback},
     record::{CastRecorder, TitleBar},
     render::{BoardBuf, HighwayView, PlayerHud, frame, scroll_rate},
-    results::ResultCard,
+    results::{GHOST_BUCKETS, PbGhost, ResultCard, ResultsAction},
     theme::Theme,
 };
 
@@ -192,6 +192,7 @@ pub fn run(
                 crate::settings::mode()?,
                 &mut active_theme,
                 &song_title,
+                None,
                 recorder.as_mut(),
             )?;
             if card.is_none() {
@@ -269,6 +270,29 @@ pub fn play_selected(
     choice: Selection,
     guitar: &mut Inputs,
 ) -> Result<Option<ResultCard>, String> {
+    play_selected_inner(dir, stream, preloaded, choice, guitar, None).map(|r| r.map(|(c, _)| c))
+}
+
+/// Play one song inside a multi-song setlist. Returns `Some((card, continue_setlist))` or `None` if quit.
+pub fn play_setlist_song(
+    dir: &Path,
+    stream: Option<&str>,
+    preloaded: Option<&Chart>,
+    choice: Selection,
+    guitar: &mut Inputs,
+    setlist_tag: &str,
+) -> Result<Option<(ResultCard, bool)>, String> {
+    play_selected_inner(dir, stream, preloaded, choice, guitar, Some(setlist_tag))
+}
+
+fn play_selected_inner(
+    dir: &Path,
+    stream: Option<&str>,
+    preloaded: Option<&Chart>,
+    choice: Selection,
+    guitar: &mut Inputs,
+    setlist_tag: Option<&str>,
+) -> Result<Option<(ResultCard, bool)>, String> {
     let owned;
     let chart = match preloaded {
         Some(c) => c,
@@ -289,6 +313,44 @@ pub fn play_selected(
     let audio = SongAudio::for_library(dir, stream)?;
     let theme = crate::settings::theme()?;
     let title = chart.meta.name.as_deref().unwrap_or("Fretline").to_owned();
+    if let Some(tag) = setlist_tag {
+        let mode = crate::settings::mode()?;
+        let key = crate::results::key_from_hash(chart.hash, choice, mode);
+        let pb_ghost = crate::results::read_ghost(&key);
+        let heading = format!("{tag} · {choice} · {}", mode.name());
+        let mut active_theme = theme;
+        let Some(card) = play_pass(
+            &audio,
+            &tempo,
+            &notes,
+            &song_sections,
+            choice.part,
+            &heading,
+            Some(guitar),
+            None,
+            1.0,
+            true,
+            mode,
+            &mut active_theme,
+            &title,
+            pb_ghost.as_ref(),
+            None,
+        )?
+        else {
+            return Ok(None);
+        };
+        let action = crate::results::screen(
+            guitar,
+            &card,
+            &key,
+            &title,
+            &format!("{tag} · {choice}"),
+            true,
+            active_theme,
+        )?;
+        let keep_going = !matches!(action, ResultsAction::Exit) && !guitar.quit;
+        return Ok(Some((card, keep_going)));
+    }
     full_session(
         chart.hash,
         &audio,
@@ -302,6 +364,7 @@ pub fn play_selected(
         &title,
         None,
     )
+    .map(|opt| opt.map(|c| (c, false)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +385,7 @@ fn full_session(
     let key = crate::results::key_from_hash(chart_hash, choice, mode);
     let heading = format!("{choice} · {}", mode.name());
     loop {
+        let pb_ghost = crate::results::read_ghost(&key);
         let Some(card) = play_pass(
             audio,
             tempo,
@@ -336,12 +400,13 @@ fn full_session(
             mode,
             &mut theme,
             song_title,
+            pb_ghost.as_ref(),
             recorder.as_deref_mut(),
         )?
         else {
             return Ok(None);
         };
-        if !crate::results::screen(
+        match crate::results::screen(
             guitar,
             &card,
             &key,
@@ -350,7 +415,42 @@ fn full_session(
             library,
             theme,
         )? {
-            return Ok(Some(card));
+            ResultsAction::Exit => return Ok(Some(card)),
+            ResultsAction::Retry => continue,
+            ResultsAction::PracticeWeakest(sec) => {
+                let drill_riff = Riff {
+                    start: sec.start,
+                    end: sec.end,
+                    passes: 3,
+                };
+                for pass in 1..=3 {
+                    let drill_heading =
+                        format!("{choice}   PRACTICE {pass}/3 · {} · 75%", sec.name);
+                    let res = play_pass(
+                        audio,
+                        tempo,
+                        notes,
+                        sections,
+                        choice.part,
+                        &drill_heading,
+                        Some(guitar),
+                        Some(drill_riff),
+                        0.75,
+                        library,
+                        mode,
+                        &mut theme,
+                        song_title,
+                        None,
+                        None,
+                    )?;
+                    if res.is_none() {
+                        break;
+                    }
+                }
+                if guitar.quit {
+                    return Ok(Some(card));
+                }
+            }
         }
     }
 }
@@ -364,6 +464,8 @@ struct Segment<'a> {
     end: Option<f64>,
     speed: f64,
     theme: Theme,
+    pb_ghost: Option<&'a PbGhost>,
+    song_len: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +483,7 @@ fn play_pass(
     mode: Mode,
     theme: &mut Theme,
     song_title: &str,
+    pb_ghost: Option<&PbGhost>,
     mut recorder: Option<&mut CastRecorder>,
 ) -> Result<Option<ResultCard>, String> {
     let begin = riff.map_or(0., |r| r.start);
@@ -397,6 +500,8 @@ fn play_pass(
     game.practice = riff.is_some() || (base_speed - 1.0).abs() > 1e-3;
     game.fail_enabled = fail_enabled;
     let mut practiced = game.practice;
+    let mut ghost_samples = [0u64; GHOST_BUCKETS];
+    let mut ghost_filled = 0usize;
     if let Some(g) = &mut guitar {
         g.clear_keys();
     }
@@ -424,9 +529,12 @@ fn play_pass(
                     end: Some(d.end),
                     speed: f64::from(d.speed_pct) / 100.0,
                     theme: *theme,
+                    pb_ghost: None,
+                    song_len,
                 },
                 guitar.as_deref_mut(),
                 &mut d.game,
+                None,
                 recorder.as_deref_mut(),
             )?
         } else {
@@ -441,9 +549,12 @@ fn play_pass(
                     end,
                     speed: base_speed,
                     theme: *theme,
+                    pb_ghost: (!practiced).then_some(pb_ghost).flatten(),
+                    song_len,
                 },
                 guitar.as_deref_mut(),
                 &mut game,
+                Some((&mut ghost_samples, &mut ghost_filled)),
                 recorder.as_deref_mut(),
             )?
         };
@@ -468,6 +579,20 @@ fn play_pass(
                         g.clear_keys();
                     }
                 } else {
+                    let eligible = !practiced && !game.failed();
+                    let ghost = if eligible {
+                        while ghost_filled < GHOST_BUCKETS {
+                            ghost_samples[ghost_filled] = game.score;
+                            ghost_filled += 1;
+                        }
+                        Some(PbGhost {
+                            duration: song_len,
+                            scores: ghost_samples.to_vec(),
+                        })
+                    } else {
+                        None
+                    };
+                    let weakest = crate::results::weakest_section(sections, &game.note_results);
                     return Ok(Some(ResultCard {
                         mode: game.mode,
                         hits: game.hits,
@@ -480,9 +605,12 @@ fn play_pass(
                         strums: game.strums,
                         timing: game.timing_percent(),
                         failed: game.failed(),
-                        eligible: !practiced && !game.failed(),
+                        eligible,
                         points: game.score,
                         best: game.best_combo,
+                        hit_offsets_ms: game.hit_offsets_ms,
+                        weakest_section: weakest,
+                        ghost,
                     }));
                 }
             }
@@ -1233,6 +1361,7 @@ fn segment(
     seg: Segment<'_>,
     mut guitar: Option<&mut Inputs>,
     game: &mut Game,
+    mut ghost_rec: Option<(&mut [u64; GHOST_BUCKETS], &mut usize)>,
     mut recorder: Option<&mut CastRecorder>,
 ) -> Result<Stop, String> {
     let Segment {
@@ -1244,9 +1373,12 @@ fn segment(
         end,
         speed,
         theme,
+        pb_ghost,
+        song_len,
     } = seg;
     let color = crate::color_enabled();
     let rate = scroll_rate()?;
+    let vis_enabled = crate::settings::visualizer_enabled().unwrap_or(true);
     let mut scratch = BoardBuf::default();
     let mut record_buf = Vec::new();
     let mut title_bar = TitleBar::new();
@@ -1352,18 +1484,40 @@ fn segment(
                     let _ = write!(title_buf, "Fretline — {song_title} (preview)");
                 }
                 title_bar.set(out, &title_buf)?;
+                if let Some((samples, filled)) = &mut ghost_rec
+                    && song_len > 0.0
+                    && now >= 0.0
+                {
+                    let target_bucket = (((now / song_len).clamp(0.0, 1.0) * GHOST_BUCKETS as f64)
+                        .floor() as usize)
+                        .min(GHOST_BUCKETS);
+                    while **filled < target_bucket {
+                        samples[**filled] = game.score;
+                        **filled += 1;
+                    }
+                }
+                let pb_delta = if !game.practice
+                    && let Some(ghost) = pb_ghost
+                    && let Some(target) = ghost.score_at(now)
+                {
+                    Some(game.score as i64 - target as i64)
+                } else {
+                    None
+                };
                 let view = HighwayView {
                     color,
                     theme,
                     rows_per_second: rate,
                     columns: columns.into(),
                     height: height.into(),
+                    spectrum: if vis_enabled { mixer.spectrum() } else { None },
                 };
                 let hud = guitar.as_ref().map(|g| PlayerHud {
                     game: &*game,
                     held: g.held(),
                     hint: g.hint(),
                     whammy: g.whammy(),
+                    pb_delta,
                 });
                 if let Some(rec) = &mut recorder {
                     record_buf.clear();

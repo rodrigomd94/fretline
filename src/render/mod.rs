@@ -32,6 +32,7 @@ pub struct HighwayView {
     pub rows_per_second: u8,
     pub columns: usize,
     pub height: usize,
+    pub spectrum: Option<[u8; crate::mixer::SPECTRUM_BANDS]>,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +41,7 @@ pub struct PlayerHud<'a> {
     pub held: FretMask,
     pub hint: &'a str,
     pub whammy: Option<u8>,
+    pub pb_delta: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +52,8 @@ pub struct BoardLayout {
     pub count: usize,
     pub pad: usize,
     pub side: bool,
+    pub columns: usize,
+    pub spectrum: Option<[u8; crate::mixer::SPECTRUM_BANDS]>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -326,6 +330,7 @@ pub fn frame(
         rows_per_second,
         columns,
         height,
+        spectrum,
     } = view;
     // The board itself is 22 cells wide and begins after the four-cell target arrow.
     let pad = (columns.saturating_sub(22) / 2).saturating_sub(4);
@@ -372,6 +377,8 @@ pub fn frame(
             count,
             pad,
             side,
+            columns,
+            spectrum,
         },
     )?;
     player_footer(out, now, player, view, pad, side)
@@ -392,6 +399,8 @@ pub fn board(
         count,
         pad,
         side,
+        columns,
+        spectrum,
     } = layout;
     let seconds_per_row = 1. / f64::from(rows_per_second);
     buf.prepare(count);
@@ -500,6 +509,9 @@ pub fn board(
     };
     const PANEL_ROWS: usize = 13;
     let panel_top = count.saturating_sub(PANEL_ROWS) / 2;
+    const VIS_ROWS: usize = 10;
+    let show_vis = !stealth && spectrum.is_some() && columns >= pad + 48 && count >= VIS_ROWS;
+    let vis_top = count.saturating_sub(VIS_ROWS) / 2;
     for i in (0..count).rev() {
         let cell = buf.rows[i];
         let row_road = if i == 0 && !miss_trough.is_empty() {
@@ -525,6 +537,7 @@ pub fn board(
                 out,
                 &mut buf.panel_line,
                 p.game,
+                p.pb_delta,
                 now,
                 panel_row,
                 pad,
@@ -786,7 +799,9 @@ pub fn board(
             out.write_all(b"\x1b[0m")?;
         }
         write!(out, "{reset}{rail}")?;
+        let mut right_used = 1usize;
         if i == 0 {
+            right_used = 3;
             if stealth {
                 out.write_all("◀ 100%".as_bytes())?;
             } else if miss_alert {
@@ -799,6 +814,7 @@ pub fn board(
                 out.write_all("◀==".as_bytes())?;
             }
         } else if let Some((_, right_spark)) = sparks {
+            right_used = 3;
             if color {
                 write!(out, "│{reset}{}{right_spark}\x1b[0m", theme.particle_ink())?;
             } else {
@@ -806,6 +822,15 @@ pub fn board(
             }
         } else {
             out.write_all("│".as_bytes())?;
+        }
+        if show_vis
+            && let Some(bands) = spectrum
+            && let Some(vis_row) = visual_row.checked_sub(vis_top)
+            && vis_row < VIS_ROWS
+        {
+            let gap = 5usize.saturating_sub(right_used);
+            write!(out, "{reset}{:gap$}", "")?;
+            write_spectrum_row(out, bands, vis_row, color, theme)?;
         }
         writeln!(out, "{reset}\x1b[K")?;
     }
@@ -840,7 +865,7 @@ fn player_footer(
         timing_bar(out, g, now, pad, color, stealth)?;
         if !side {
             write_compact_rock(out, g, now, color, stealth)?;
-            write_compact_score(out, g, now, color, stealth)?;
+            write_compact_score(out, g, player.and_then(|p| p.pb_delta), now, color, stealth)?;
         }
         if let Some(w) = whammy {
             let bars = usize::from(w).div_ceil(10);
@@ -969,18 +994,25 @@ fn write_compact_rock(
 fn write_compact_score(
     out: &mut impl Write,
     g: &Game,
+    pb_delta: Option<i64>,
     now: f64,
     color: bool,
     stealth: bool,
 ) -> io::Result<()> {
     if g.mode == Mode::Accuracy {
-        return writeln!(
+        write!(
             out,
-            "TIMING {:6.2}%   SCORE {}   BEST {}\x1b[K",
+            "TIMING {:6.2}%   SCORE {}   BEST {}",
             g.timing_percent(),
             g.score,
             g.best_combo
-        );
+        )?;
+        if let Some(delta) = pb_delta
+            && !g.practice
+        {
+            write!(out, "   PB {:+}", delta)?;
+        }
+        return writeln!(out, "\x1b[K");
     }
     let mult = g.multiplier();
     let mult_ev = g.mult_event(now);
@@ -1004,6 +1036,23 @@ fn write_compact_score(
         out.write_all(b"\x1b[0m")?;
     }
     write!(out, "  COMBO {}   BEST {}", g.streak, g.best_combo)?;
+    if let Some(delta) = pb_delta
+        && !g.practice
+    {
+        if color {
+            out.write_all(if delta >= 0 {
+                b"  \x1b[1;92m"
+            } else {
+                b"  \x1b[93m"
+            })?;
+        } else {
+            out.write_all(b"  ")?;
+        }
+        write!(out, "PB {delta:+}")?;
+        if color {
+            out.write_all(b"\x1b[0m")?;
+        }
+    }
     if let Some((MultEventKind::Milestone(n), _)) = mult_ev
         && !stealth
     {
@@ -1100,11 +1149,53 @@ fn tier_color(mult: u64) -> &'static str {
     }
 }
 
+/// Render one row (0..10) of the 17-column live 8-band audio spectrum/VU panel on the right side.
+fn write_spectrum_row(
+    out: &mut impl Write,
+    bands: [u8; crate::mixer::SPECTRUM_BANDS],
+    row: usize,
+    color: bool,
+    theme: Theme,
+) -> io::Result<()> {
+    let border = if color { theme.power_rail() } else { "" };
+    let reset = if color { "\x1b[0m" } else { "" };
+    match row {
+        0 => write!(out, "{border}╭─ AUDIO EQ ────╮{reset}"),
+        9 => write!(out, "{border}╰───────────────╯{reset}"),
+        1..=8 => {
+            // cell = 7 at top (row 1), 0 at bottom (row 8); 8 cells * 8 substeps = 64 levels.
+            let cell = 8 - row;
+            let bar_ink = if !color {
+                ""
+            } else if cell >= 6 {
+                "\x1b[1;97m"
+            } else if cell >= 4 {
+                theme.particle_ink()
+            } else {
+                theme.power_rail()
+            };
+            let glyphs = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+            write!(out, "{border}│{reset}{bar_ink}")?;
+            for (idx, &pct) in bands.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b" ")?;
+                }
+                let sub = (usize::from(pct) * 64 + 50) / 100;
+                let level = sub.saturating_sub(cell * 8).min(8);
+                out.write_all(glyphs[level].as_bytes())?;
+            }
+            write!(out, "{reset}{border}│{reset}")
+        }
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_panel_row(
     out: &mut impl Write,
     text: &mut String,
     g: &Game,
+    pb_delta: Option<i64>,
     now: f64,
     row: usize,
     pad: usize,
@@ -1229,6 +1320,13 @@ fn score_panel_row(
                 text.push_str("  ★ FC");
             }
         }
+        11 => {
+            if let Some(delta) = pb_delta {
+                let sign = if delta >= 0 { '+' } else { '-' };
+                let mag = crate::results::format_commas(delta.unsigned_abs());
+                let _ = write!(text, "  PB {sign}{mag}");
+            }
+        }
         _ => {}
     }
 
@@ -1336,6 +1434,12 @@ fn score_panel_row(
         "\x1b[1;96m"
     } else if row == 10 && !g.practice && g.misses == 0 && g.hits >= 10 && g.streak == g.hits {
         "\x1b[1;93m"
+    } else if row == 11 && !g.practice {
+        match pb_delta {
+            Some(d) if d >= 0 => "\x1b[1;92m",
+            Some(_) => "\x1b[93m",
+            None => "",
+        }
     } else {
         ""
     };
@@ -1365,6 +1469,7 @@ mod tests {
             rows_per_second: DEFAULT_ROWS_PER_SECOND,
             columns,
             height,
+            spectrum: None,
         }
     }
 
@@ -1412,6 +1517,7 @@ mod tests {
                     held: fm(1),
                     hint: "",
                     whammy,
+                    pb_delta: None,
                 }),
                 default_view(color, 96, 28),
             )
@@ -1529,6 +1635,7 @@ mod tests {
                 held: fm(1),
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(false, 96, 28),
         )
@@ -1548,6 +1655,7 @@ mod tests {
                 held: fm(1),
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             HighwayView {
                 color: false,
@@ -1555,6 +1663,7 @@ mod tests {
                 rows_per_second: DEFAULT_ROWS_PER_SECOND,
                 columns: 96,
                 height: 28,
+                spectrum: None,
             },
         )
         .unwrap();
@@ -1651,6 +1760,7 @@ mod tests {
                     held: FretMask::EMPTY,
                     hint: "",
                     whammy: None,
+                    pb_delta: None,
                 }),
                 default_view(color, columns, 28),
             )
@@ -1727,6 +1837,7 @@ mod tests {
                 held: FretMask::EMPTY,
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(true, 96, 28),
         )
@@ -1756,6 +1867,7 @@ mod tests {
                     &mut out,
                     &mut scratch.panel_line,
                     &g,
+                    None,
                     0.0,
                     row,
                     25,
@@ -1787,6 +1899,7 @@ mod tests {
                 held: FretMask::EMPTY,
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(true, 80, 24),
         )
@@ -1813,6 +1926,7 @@ mod tests {
                 held: FretMask::EMPTY,
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(false, 100, 40),
         )
@@ -1823,6 +1937,36 @@ mod tests {
             (8..=16).contains(&rock_line),
             "expected vertically centered ROCK panel on 40-row screen, got line {rock_line}"
         );
+
+        // Live PB pace delta and right-side AUDIO EQ visualizer render cleanly on 80x24+.
+        let mut vis_buf = Vec::new();
+        frame(
+            &mut vis_buf,
+            &mut scratch,
+            &[],
+            0.,
+            "Expert",
+            Some(PlayerHud {
+                game: &g,
+                held: FretMask::EMPTY,
+                hint: "",
+                whammy: None,
+                pb_delta: Some(1250),
+            }),
+            HighwayView {
+                color: false,
+                theme: Theme::Synthwave,
+                rows_per_second: DEFAULT_ROWS_PER_SECOND,
+                columns: 96,
+                height: 24,
+                spectrum: Some([90, 75, 60, 50, 40, 30, 20, 10]),
+            },
+        )
+        .unwrap();
+        let vis = String::from_utf8(vis_buf).unwrap();
+        assert!(vis.contains("PB +1,250"));
+        assert!(vis.contains("╭─ AUDIO EQ ────╮"));
+        assert!(vis.contains("╰───────────────╯"));
     }
 
     #[test]
@@ -1848,6 +1992,7 @@ mod tests {
                 &mut out,
                 &mut scratch.panel_line,
                 &g,
+                None,
                 t10,
                 row,
                 25,
@@ -1869,6 +2014,7 @@ mod tests {
                 held: fm(1),
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(false, 80, 24),
         )
@@ -1887,6 +2033,7 @@ mod tests {
                 &mut out,
                 &mut scratch.panel_line,
                 &g,
+                None,
                 t50,
                 row,
                 25,
@@ -1913,6 +2060,7 @@ mod tests {
                 held: fm(1),
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(false, 80, 24),
         )
@@ -1939,6 +2087,7 @@ mod tests {
                 held: FretMask::EMPTY,
                 hint: "",
                 whammy: None,
+                pb_delta: None,
             }),
             default_view(false, 80, 24),
         )
@@ -1969,6 +2118,7 @@ mod tests {
                     held: FretMask::EMPTY,
                     hint: "A–G frets",
                     whammy,
+                    pb_delta: None,
                 }),
                 default_view(false, cols, height),
             )
@@ -2013,6 +2163,7 @@ mod tests {
                     held: FretMask::EMPTY,
                     hint: "",
                     whammy: None,
+                    pb_delta: None,
                 }),
                 default_view(true, 0, 0),
             )

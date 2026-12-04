@@ -3,11 +3,12 @@ pub mod ui;
 use crate::{
     DIFFICULTIES, Instrument,
     art::{is_album_art_filename, load_thumbnail},
-    audio::has_playable_audio,
+    audio::{PreviewPlayer, has_playable_audio},
     chart::{Chart, Metadata, SongFiles, scan_chart_from_files},
     clean_text,
     input::Inputs,
     instrument::{FretMask, Selection},
+    results::SetlistEntryResult,
 };
 use crossterm::event::KeyCode;
 use ratatui::text::Line;
@@ -28,6 +29,7 @@ struct Song {
     parts: Vec<(Instrument, Vec<usize>)>,
     hash: Option<u64>,
     best_score: u64,
+    preview_start_ms: Option<u64>,
     art_path: Option<PathBuf>,
     issue: Option<&'static str>,
 }
@@ -205,6 +207,7 @@ fn describe(
         parts,
         hash,
         best_score: 0,
+        preview_start_ms: meta.preview_start_ms,
         art_path,
         issue,
     })
@@ -300,6 +303,7 @@ fn scan_sources(roots: Vec<PathBuf>, remote_url: Option<String>, tx: mpsc::SyncS
                         parts: vec![],
                         hash: None,
                         best_score: 0,
+                        preview_start_ms: None,
                         art_path: None,
                         issue: None,
                     };
@@ -334,6 +338,9 @@ enum Action {
     Random,
     ToggleFav,
     CycleSort,
+    ToggleQueue,
+    StartSetlist,
+    ClearQueue,
     Text(char),
     Erase,
 }
@@ -497,6 +504,9 @@ fn keyboard_action(key: KeyCode) -> Option<Action> {
         KeyCode::F(5) => Action::Random,
         KeyCode::F(6) => Action::ToggleFav,
         KeyCode::F(7) => Action::CycleSort,
+        KeyCode::F(8) | KeyCode::Tab => Action::ToggleQueue,
+        KeyCode::F(9) => Action::StartSetlist,
+        KeyCode::F(10) => Action::ClearQueue,
         KeyCode::Up => Action::Up,
         KeyCode::Down => Action::Down,
         KeyCode::PageUp => Action::PageUp,
@@ -535,6 +545,49 @@ enum Page {
     Mode(usize),
     Instrument(usize),
     Difficulty { instrument: usize, cursor: usize },
+    SetlistDiff(usize),
+}
+
+fn pick_random_setlist(visible: &[usize], songs: &[Song], count: usize, seed: u64) -> Vec<String> {
+    let mut playable: Vec<usize> = visible
+        .iter()
+        .copied()
+        .filter(|&i| songs[i].issue.is_none())
+        .collect();
+    if playable.is_empty() {
+        return Vec::new();
+    }
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    // Fisher-Yates shuffle using xorshift64
+    for i in (1..playable.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let j = (x as usize) % (i + 1);
+        playable.swap(i, j);
+    }
+    playable
+        .into_iter()
+        .take(count)
+        .map(|i| songs[i].fav_key())
+        .collect()
+}
+
+fn best_selection_for_difficulty(song: &Song, target_level: usize) -> Option<Selection> {
+    if song.parts.is_empty() {
+        return None;
+    }
+    // Prefer Lead, then Rhythm/Bass/Coop, picking the level closest to `target_level`.
+    let (part, levels) = song
+        .parts
+        .iter()
+        .find(|(p, _)| *p == Instrument::Lead)
+        .unwrap_or(&song.parts[0]);
+    let level = levels
+        .iter()
+        .copied()
+        .min_by_key(|&l| (l.abs_diff(target_level), target_level.saturating_sub(l)))?;
+    Some(Selection { part: *part, level })
 }
 
 struct LoadedSource {
@@ -741,6 +794,13 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut game_mode = crate::settings::mode()?;
     let mut theme = crate::settings::theme()?;
     let mut favs = crate::settings::saved_favorites().unwrap_or_default();
+    let mut profile_name = crate::settings::active_profile();
+    let mut preview_enabled = crate::settings::preview_audio_enabled().unwrap_or(true);
+    let mut preview = PreviewPlayer::default();
+    let mut preview_target: Option<usize> = None;
+    let mut preview_since = Instant::now();
+    let mut preview_active_for: Option<usize> = None;
+    let mut queue: Vec<String> = Vec::new();
     let mut sort = SortMode::default();
     let mut rng_counter: u64 = 1;
     let mut art_cache = ArtCache::new();
@@ -809,6 +869,35 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
         if art_cache.poll(wanted_art) {
             redraw = true;
         }
+        let wanted_preview = if preview_enabled && page == Page::Songs {
+            visible
+                .get(cursor)
+                .copied()
+                .filter(|&i| songs[i].issue.is_none())
+        } else {
+            None
+        };
+        if wanted_preview != preview_target {
+            preview.stop();
+            preview_target = wanted_preview;
+            preview_since = Instant::now();
+            preview_active_for = None;
+        } else if let Some(idx) = wanted_preview
+            && preview_active_for != Some(idx)
+            && preview_since.elapsed() >= Duration::from_millis(450)
+        {
+            match &songs[idx].source {
+                Source::Local { dir, .. } => {
+                    preview.start_local(dir, songs[idx].preview_start_ms);
+                }
+                Source::Remote { entry, .. } => {
+                    preview.start_remote(&entry.audio_url, songs[idx].preview_start_ms);
+                }
+            }
+            preview_active_for = Some(idx);
+            redraw = true;
+        }
+        let preview_playing = preview.is_playing();
         if redraw {
             let color = ui.color;
             let view = ui::View {
@@ -816,6 +905,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 visible: &visible,
                 filter: &filter,
                 favs: &favs,
+                queue: &queue,
                 sort,
                 cursor,
                 page,
@@ -825,6 +915,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 color,
                 art: art_cache.current(wanted_art),
                 sources_label: &sources_label,
+                profile_name: &profile_name,
+                preview_playing,
                 show_badges,
                 status: &status,
             };
@@ -870,6 +962,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             redraw = true;
             let a = match a {
                 Action::Select if page == Page::Mode(1) => Action::Couch,
+                Action::Select if page == Page::Mode(2) => Action::StartSetlist,
                 Action::Erase if page != Page::Songs || !filter.editing => Action::Back,
                 Action::Text('/') if !filter.editing || page != Page::Songs => Action::Search,
                 other => other,
@@ -884,6 +977,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             }
             match a {
                 Action::Couch => {
+                    preview.stop();
+                    preview_active_for = None;
                     if let Some(&i) = visible.get(cursor) {
                         if let Some(reason) = songs[i].issue {
                             status = format!("Cannot play: {reason}");
@@ -897,7 +992,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                                 &mut guitar,
                             );
                             status = match result {
-                                Ok(Some(score)) => format!("Band score: {score} · {}", song.title),
+                                Ok(Some(msg)) => format!("{msg} · {}", song.title),
                                 Ok(None) => "Couch session stopped".into(),
                                 Err(e) => format!("Cannot play co-op: {}", clean_text(&e)),
                             };
@@ -915,13 +1010,32 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     filter.editing = true;
                 }
                 Action::Settings => {
+                    preview.stop();
+                    preview_active_for = None;
                     let outcome = crate::settings::menu(&mut guitar)?;
                     game_mode = outcome.mode;
                     theme = outcome.theme;
+                    preview_enabled = outcome.preview_audio;
+                    if !preview_enabled {
+                        preview.stop();
+                    }
                     if guitar.quit {
                         return Ok(());
                     }
                     guitar.clear_keys();
+                    if outcome.profile_changed {
+                        profile_name = crate::settings::active_profile();
+                        favs = crate::settings::saved_favorites().unwrap_or_default();
+                        for s in &mut songs {
+                            s.refresh_best_score(game_mode);
+                        }
+                        if matches!(sort, SortMode::Favorites | SortMode::BestScore) {
+                            sort_songs(&mut songs, sort, &favs);
+                            selected = None;
+                        }
+                        filter.rebuild(&songs, &favs, &mut visible, &mut cursor);
+                        status = format!("Switched profile to {profile_name}.");
+                    }
                     if outcome.sources_changed {
                         match load_source(None, true) {
                             Ok(loaded) => {
@@ -931,6 +1045,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                                 sources_label = loaded.sources_label;
                                 show_badges = loaded.show_badges;
                                 visible = (0..songs.len()).collect();
+                                queue.clear();
                                 selected = None;
                                 filter = Filter::default();
                                 cursor = 0;
@@ -1033,6 +1148,58 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                         status = format!("Sorted by: {}", sort.label());
                     }
                 }
+                Action::ToggleQueue => {
+                    if page == Page::Songs
+                        && !filter.editing
+                        && let Some(&i) = visible.get(cursor)
+                    {
+                        if let Some(reason) = songs[i].issue {
+                            status = format!("Cannot queue: {reason}");
+                        } else {
+                            let key = songs[i].fav_key();
+                            let title = songs[i].title.clone();
+                            if let Some(pos) = queue.iter().position(|k| k == &key) {
+                                queue.remove(pos);
+                                status = format!(
+                                    "Removed from setlist ({} queued): {title}",
+                                    queue.len()
+                                );
+                            } else {
+                                queue.push(key);
+                                status = format!(
+                                    "Queued #{}: {title} (press F9 to play setlist)",
+                                    queue.len()
+                                );
+                            }
+                        }
+                    }
+                }
+                Action::ClearQueue => {
+                    if !queue.is_empty() {
+                        queue.clear();
+                        status = "Setlist queue cleared.".into();
+                    }
+                }
+                Action::StartSetlist => {
+                    if queue.is_empty() {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.subsec_nanos() as u64);
+                        rng_counter = rng_counter.wrapping_add(1);
+                        queue = pick_random_setlist(
+                            &visible,
+                            &songs,
+                            5,
+                            nanos ^ rng_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        );
+                        if queue.is_empty() {
+                            status = "No playable songs available for a setlist.".into();
+                            continue;
+                        }
+                        status = format!("Generated random {}-song setlist!", queue.len());
+                    }
+                    page = Page::SetlistDiff(3); // Default to Expert
+                }
                 Action::Back if page != Page::Songs => {
                     page = match page {
                         Page::Difficulty { instrument, .. }
@@ -1066,7 +1233,11 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                     let down = matches!(a, Action::Down);
                     match &mut page {
                         Page::Songs => cursor = move_cursor(cursor, down, visible.len()),
-                        Page::Mode(i) => *i = move_cursor(*i, down, 2),
+                        Page::Mode(i) => {
+                            let mode_count = if queue.is_empty() { 2 } else { 3 };
+                            *i = move_cursor(*i, down, mode_count);
+                        }
+                        Page::SetlistDiff(d) => *d = move_cursor(*d, down, DIFFICULTIES.len()),
                         Page::Instrument(i) => {
                             *i = move_cursor(*i, down, songs[visible[cursor]].parts.len())
                         }
@@ -1082,6 +1253,86 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                         }
                     }
                 }
+                Action::Select if matches!(page, Page::SetlistDiff(_)) => {
+                    let Page::SetlistDiff(target_level) = page else {
+                        unreachable!()
+                    };
+                    preview.stop();
+                    preview_active_for = None;
+                    let song_indices: Vec<usize> = queue
+                        .iter()
+                        .filter_map(|k| {
+                            songs
+                                .iter()
+                                .position(|s| s.issue.is_none() && s.fav_key() == *k)
+                        })
+                        .collect();
+                    let mut setlist_results = Vec::new();
+                    let total = song_indices.len();
+                    for (pos, idx) in song_indices.into_iter().enumerate() {
+                        if let Err(e) = songs[idx].prepare(idx, &mut selected) {
+                            status = format!("Skipped {}: {}", songs[idx].title, clean_text(&e));
+                            continue;
+                        }
+                        let Some(choice) = best_selection_for_difficulty(&songs[idx], target_level)
+                        else {
+                            continue;
+                        };
+                        let (dir, stream, cached) = songs[idx].playback(&selected);
+                        let tag = format!("SETLIST {}/{}", pos + 1, total);
+                        match crate::session::play_setlist_song(
+                            dir,
+                            stream,
+                            cached,
+                            choice,
+                            &mut guitar,
+                            &tag,
+                        ) {
+                            Ok(Some((card, keep_going))) => {
+                                let (stars, grade) = card.rating();
+                                setlist_results.push(SetlistEntryResult {
+                                    title: songs[idx].title.clone(),
+                                    points: card.points,
+                                    stars,
+                                    grade,
+                                    hit_percent: card.hit_percent(),
+                                    is_fc: card.is_fc(),
+                                });
+                                if !keep_going || guitar.quit {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                status = format!(
+                                    "Could not play {}: {}",
+                                    songs[idx].title,
+                                    clean_text(&e)
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    theme = crate::settings::theme().unwrap_or(theme);
+                    if !setlist_results.is_empty() && !guitar.quit {
+                        let _ =
+                            crate::results::setlist_screen(&mut guitar, &setlist_results, theme);
+                        let total_pts: u64 = setlist_results.iter().map(|r| r.points).sum();
+                        status = format!(
+                            "Setlist complete: {} songs · {} pts",
+                            setlist_results.len(),
+                            crate::results::format_commas(total_pts)
+                        );
+                    }
+                    queue.clear();
+                    ui.terminal.clear().map_err(|e| e.to_string())?;
+                    if guitar.quit {
+                        return Ok(());
+                    }
+                    guitar.clear_keys();
+                    page = Page::Songs;
+                    break;
+                }
                 Action::Select if !visible.is_empty() => {
                     let song = &songs[visible[cursor]];
                     if let Some(reason) = song.issue {
@@ -1091,6 +1342,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                         cursor: d,
                     } = page
                     {
+                        preview.stop();
+                        preview_active_for = None;
                         let (part, levels) = &song.parts[instrument];
                         let (dir, stream, cached) = song.playback(&selected);
                         let result = crate::session::play_selected(
@@ -1142,10 +1395,16 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             }
         }
         if !redraw {
-            // 0 wakeups/sec when idle; poll briefly only while scanning or decoding art.
+            // 0 wakeups/sec when idle; poll briefly only while scanning, decoding art, or debouncing preview audio.
             let mut wait = scanning.then_some(Duration::from_millis(25));
             if let Some(art_wait) = art_cache.next_wait() {
                 wait = Some(wait.map_or(art_wait, |w| w.min(art_wait)));
+            }
+            if let Some(idx) = preview_target
+                && preview_active_for != Some(idx)
+            {
+                let rem = Duration::from_millis(450).saturating_sub(preview_since.elapsed());
+                wait = Some(wait.map_or(rem, |w| w.min(rem)));
             }
             guitar.wait(wait);
         }
@@ -1172,6 +1431,7 @@ mod tests {
             parts: vec![],
             hash: None,
             best_score: 0,
+            preview_start_ms: None,
             art_path: None,
             issue,
         }

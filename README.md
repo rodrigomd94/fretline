@@ -12,11 +12,11 @@ on Easy, as long as the song includes both tracks.
 ## Highlights
 
 - **Smooth terminal highway:** Sub-row half-block scrolling (`▀`/`▄`) across strums, white-core HOPOs, taps, and open notes, with YARG-inspired Braille hit flame plumes, white-hot `ON TIME` impacts, live sustain fire collars, 5-lane open-note shockwaves, and steady crimson miss feedback.
-- **Responsive HUD:** Vertically centered 80-step eighth-block Rock meter, multiplier tier-up/milestone/break effects, centered early/late millisecond timing gauge, and themed Pause & Song Results cards with star ratings, grades, and Full Combo badges.
+- **Responsive HUD & live audio visualizer:** Vertically centered 80-step eighth-block Rock meter, live `PB +/-` ghost pace delta, multiplier tier-up/milestone/break effects, real-time 8-band right-side `AUDIO EQ` spectrum visualizer, centered early/late millisecond timing gauge, and themed Pause & Song Results cards with timing offset histograms and one-key weakest-section practice jump.
 - **Per-instrument stem muting & live whammy DSP:** Native low-latency PipeWire/PulseAudio & ALSA stem mixer smoothly mutes your instrument track (`guitar`, `bass`, or `rhythm`) on misses, adds subtle muted-string miss SFX, and bends stem pitch live when whammying held sustains.
-- **Practice mode & section picker:** Pitch-preserving slow-down (`50%`–`100%` via `--speed` or the pause menu), chart `[Events]` / MIDI section picker, and multi-pass riff looping.
+- **Practice mode, setlists & library previews:** Pitch-preserving slow-down (`50%`–`100%` via `--speed` or pause menu), chart `[Events]` / MIDI section picker, soft faded **library audio previews**, queued & random 5-song **Setlists** with cumulative results cards, and switchable **local player profiles**.
 - **5 built-in themes:** `Default`, `CRT Green`, `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` — cycle anytime with **V** in the library or pause menu, or via `--theme`.
-- **Couch co-op & interactive attach:** Split-screen two-player on one terminal, or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2` (add `--play` to send P2's keyboard or guitar input back to the host).
+- **Couch co-op, 1v1 Battle & interactive attach:** Split-screen Co-op Band or **1v1 Score Battle** (with live tug-of-war lead bar), or pop P2 onto a second monitor or SSH/LAN terminal with `fretline attach --player 2` (add `--play` to send P2's keyboard or guitar input back to the host).
 - **Multi-library, favorites & server combining:** Manage multiple local song folders and combine them with a remote song server in Settings (`F2`), with `[LOC]` / `[SRV]` badges, favorites (`F6`), random song (`F5`), and sort cycling (`F7`).
 - **Terminal-native extras:** Half-block album art in the library, asciinema v2 `.cast` replay recording (`--record`), ASCII tablature export (`fretline tab`), machine-readable `--json` output, and low-CPU Raspberry Pi support.
 
@@ -44,8 +44,8 @@ Grab the latest Linux **x86-64** or **ARM64 (Raspberry Pi)** binary from the
 no Rust toolchain required:
 
 ```sh
-# Replace v0.6.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
-VERSION=v0.6.0
+# Replace v0.7.0 with the latest tag, and use aarch64-unknown-linux-gnu on Raspberry Pi / ARM64
+VERSION=v0.7.0
 TARGET=x86_64-unknown-linux-gnu
 
 curl -LO "https://github.com/rodrigomd94/fretline/releases/download/${VERSION}/fretline-${VERSION}-${TARGET}.tar.gz"
@@ -129,7 +129,10 @@ the [player reference](docs/reference.md).
 | Jump to a random playable song | **F5** in the library |
 | Toggle favorite (`★`) | **F6** in the library |
 | Cycle sort (`Artist` / `Title` / `Favorites` / `Best Score`) | **F7** in the library |
-| Open settings, manage libraries, or test a controller | **F2** or **blue** in the library |
+| Add/remove song in Setlist queue | **F8** or **Tab** in the library |
+| Play Setlist (or Random 5-Song Setlist if queue empty) | **F9** in the library |
+| Clear Setlist queue | **F10** in the library |
+| Open settings, profiles, libraries, or test a controller | **F2** or **blue** in the library |
 | Cycle visual theme | **V** in the library or pause menu |
 | Pause / slow-down / practice a section or last 10s | **P**, **Esc**, or mapped **Start** |
 | Activate star power | **Enter** or mapped star power button when **READY** |

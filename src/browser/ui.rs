@@ -42,6 +42,7 @@ pub(super) struct View<'a> {
     pub visible: &'a [usize],
     pub filter: &'a Filter,
     pub favs: &'a BTreeSet<String>,
+    pub queue: &'a [String],
     pub sort: SortMode,
     pub cursor: usize,
     pub page: Page,
@@ -51,15 +52,18 @@ pub(super) struct View<'a> {
     pub color: bool,
     pub art: Option<&'a [Line<'static>]>,
     pub sources_label: &'a str,
+    pub profile_name: &'a str,
+    pub preview_playing: bool,
     pub show_badges: bool,
     pub status: &'a str,
 }
 
-fn format_details(song: &Song, mode: Mode, favorite: bool) -> String {
+fn format_details(song: &Song, mode: Mode, favorite: bool, previewing: bool) -> String {
     let mut out = format!(
-        "Source: {}{}\n",
+        "Source: {}{}{}\n",
         song.source_label(),
-        if favorite { "  ·  ★ Favorite" } else { "" }
+        if favorite { "  ·  ★ Favorite" } else { "" },
+        if previewing { "  ·  ♪ Preview" } else { "" }
     );
     if let Some(issue) = song.issue {
         out.push_str(issue);
@@ -122,8 +126,18 @@ impl View<'_> {
         } else {
             bold
         };
+        let profile_tag = if self.profile_name != crate::settings::DEFAULT_PROFILE {
+            format!("   Profile: {}", self.profile_name)
+        } else {
+            String::new()
+        };
+        let queue_tag = if !self.queue.is_empty() {
+            format!("   Setlist: {}", self.queue.len())
+        } else {
+            String::new()
+        };
         let title = format!(
-            " FRETLINE  /  LIBRARY    {} / {}   {}   Sort: {}   [{}]   ({}){}",
+            " FRETLINE  /  LIBRARY    {} / {}   {}   Sort: {}   [{}]   ({}){profile_tag}{queue_tag}{}",
             self.visible.len(),
             self.songs.len(),
             self.filter.mode.label(),
@@ -167,10 +181,22 @@ impl View<'_> {
         let (items, pos, caption): (Vec<ListItem<'_>>, usize, String) = if let Page::Mode(i) =
             self.page
         {
+            let mut mode_items = vec![ListItem::new("Solo"), ListItem::new("Couch co-op / Battle")];
+            if !self.queue.is_empty() {
+                mode_items.push(ListItem::new(format!(
+                    "Play Setlist ({} songs)",
+                    self.queue.len()
+                )));
+            }
+            (mode_items, i, " Choose how to play ".into())
+        } else if let Page::SetlistDiff(d) = self.page {
             (
-                vec![ListItem::new("Solo"), ListItem::new("Couch co-op")],
-                i,
-                " Choose how to play ".into(),
+                DIFFICULTIES.iter().map(|&n| ListItem::new(n)).collect(),
+                d,
+                format!(
+                    " Setlist ({} songs) · Preferred difficulty ",
+                    self.queue.len()
+                ),
             )
         } else if let (Page::Difficulty { instrument, cursor }, Some(s)) = (self.page, selected) {
             let (part, levels) = &s.parts[instrument];
@@ -205,6 +231,16 @@ impl View<'_> {
                     .map(|&i| {
                         let s = &self.songs[i];
                         let mut spans = Vec::with_capacity(4);
+                        if let Some(qpos) = self.queue.iter().position(|k| k == &s.fav_key()) {
+                            let style = if self.color {
+                                Style::default()
+                                    .fg(Color::Magenta)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            };
+                            spans.push(Span::styled(format!("[#{}] ", qpos + 1), style));
+                        }
                         if s.is_favorite(self.favs) {
                             let style = if self.color {
                                 Style::default()
@@ -265,7 +301,12 @@ impl View<'_> {
         if area.width >= 76 {
             let name = selected.map_or("", |s| s.title.as_str());
             let details = selected.map_or_else(String::new, |s| {
-                format_details(s, self.game_mode, s.is_favorite(self.favs))
+                format_details(
+                    s,
+                    self.game_mode,
+                    s.is_favorite(self.favs),
+                    self.preview_playing,
+                )
             });
             let block = Block::bordered().title(" Selected song ");
             let inner = block.inner(detail);
@@ -293,7 +334,7 @@ impl View<'_> {
         }
         f.render_widget(
             Paragraph::new(format!(
-                "{}\nEnter/G: play  F2/B: settings  F3/Y: filter  F4: co-op  F5: random  F6: ★fav  F7: sort  Esc/R: back",
+                "{}\nEnter: play  F2: settings  F3: filter  F4: co-op  F5: rnd  F6: ★fav  F7: sort  F8/Tab: queue  F9: setlist",
                 self.status
             ))
             .wrap(Wrap { trim: true }),

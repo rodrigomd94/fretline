@@ -1,17 +1,151 @@
 use crate::{
     DIFFICULTIES, Instrument,
+    chart::SongSection,
     game::{Mode, StrumStats},
     input::Inputs,
     instrument::{FretMask, Selection},
     theme::Theme,
 };
 use crossterm::event::KeyCode;
+use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+pub const GHOST_BUCKETS: usize = 20;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PbGhost {
+    pub duration: f64,
+    pub scores: Vec<u64>,
+}
+
+impl PbGhost {
+    pub fn score_at(&self, now: f64) -> Option<u64> {
+        if self.duration <= 0.0 || self.scores.is_empty() || now < 0.0 {
+            return None;
+        }
+        let n = self.scores.len();
+        let frac = (now / self.duration).clamp(0.0, 1.0);
+        let pos = frac * n as f64;
+        let idx = (pos.floor() as usize).min(n);
+        if idx == 0 {
+            return Some((self.scores[0] as f64 * pos).round() as u64);
+        }
+        if idx >= n {
+            return Some(self.scores[n - 1]);
+        }
+        let prev = self.scores[idx - 1] as f64;
+        let next = self.scores[idx] as f64;
+        let t = pos - idx as f64;
+        Some((prev + (next - prev) * t).round() as u64)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeakestSection {
+    pub section: SongSection,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+impl WeakestSection {
+    pub fn hit_percent(&self) -> f64 {
+        100.0 * self.hits as f64 / (self.hits + self.misses).max(1) as f64
+    }
+}
+
+pub fn weakest_section(
+    sections: &[SongSection],
+    note_results: &[(f64, bool)],
+) -> Option<WeakestSection> {
+    if sections.is_empty() || note_results.is_empty() {
+        return None;
+    }
+    let mut best: Option<WeakestSection> = None;
+    for sec in sections {
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for &(at, hit) in note_results {
+            if at >= sec.start - 0.001 && at < sec.end + 0.001 {
+                if hit {
+                    hits += 1;
+                } else {
+                    misses += 1;
+                }
+            }
+        }
+        if misses == 0 {
+            continue;
+        }
+        let cand = WeakestSection {
+            section: sec.clone(),
+            hits,
+            misses,
+        };
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                let c_pct = cand.hit_percent();
+                let b_pct = cur.hit_percent();
+                c_pct < b_pct - 0.05 || ((c_pct - b_pct).abs() <= 0.05 && cand.misses > cur.misses)
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Build a 17-bin timing sparkline (`-100ms` .. `0ms` .. `+100ms`) plus mean & std-dev in ms.
+pub fn timing_histogram(offsets_ms: &[i16]) -> Option<(String, f64, f64)> {
+    if offsets_ms.is_empty() {
+        return None;
+    }
+    const BINS: usize = 17;
+    let mut counts = [0u32; BINS];
+    let mut sum = 0.0f64;
+    for &ms in offsets_ms {
+        let clamped = f64::from(ms.clamp(-100, 100));
+        sum += clamped;
+        let norm = (clamped + 100.0) / 200.0;
+        let bin = ((norm * (BINS - 1) as f64).round() as usize).min(BINS - 1);
+        counts[bin] += 1;
+    }
+    let mean = sum / offsets_ms.len() as f64;
+    let var = offsets_ms
+        .iter()
+        .map(|&ms| {
+            let d = f64::from(ms.clamp(-100, 100)) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / offsets_ms.len() as f64;
+    let stddev = var.sqrt();
+    let peak = counts.iter().copied().max().unwrap_or(1).max(1);
+    let glyphs = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut spark = String::with_capacity(BINS * 3);
+    for (idx, &c) in counts.iter().enumerate() {
+        if c == 0 {
+            spark.push(if idx == BINS / 2 { '│' } else { '·' });
+        } else {
+            let level = (((c as usize) * 7) / peak as usize).min(7);
+            spark.push(glyphs[level]);
+        }
+    }
+    Some((spark, mean, stddev))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResultsAction {
+    Retry,
+    Exit,
+    PracticeWeakest(SongSection),
+}
 
 pub struct ResultCard {
     pub mode: Mode,
@@ -28,6 +162,9 @@ pub struct ResultCard {
     pub timing: f64,
     pub eligible: bool,
     pub failed: bool,
+    pub hit_offsets_ms: Vec<i16>,
+    pub weakest_section: Option<WeakestSection>,
+    pub ghost: Option<PbGhost>,
 }
 
 impl ResultCard {
@@ -157,11 +294,15 @@ pub fn key(dir: &Path, choice: Selection, mode: Mode) -> io::Result<String> {
 }
 
 fn record_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
+    let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .map(|p| p.join("fretline/records"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    let slug = crate::settings::active_profile_slug();
+    Some(match slug {
+        Some(s) => base.join("fretline/profiles").join(s).join("records"),
+        None => base.join("fretline/records"),
+    })
 }
 
 pub fn read_best(hash: u64, choice: Selection, mode: Mode) -> Option<u64> {
@@ -170,6 +311,18 @@ pub fn read_best(hash: u64, choice: Selection, mode: Mode) -> Option<u64> {
     fs::read_to_string(root.join(key))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub fn read_ghost(key: &str) -> Option<PbGhost> {
+    let root = record_dir()?;
+    let raw = fs::read_to_string(root.join(format!("{key}.ghost.json"))).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_ghost(root: &Path, key: &str, ghost: &PbGhost) {
+    if let Ok(json) = serde_json::to_string(ghost) {
+        let _ = crate::atomic_write(&root.join(format!("{key}.ghost.json")), json.as_bytes());
+    }
 }
 
 fn update(root: &Path, key: &str, points: u64) -> io::Result<Option<u64>> {
@@ -271,7 +424,9 @@ fn render_card(
 
     let mut out = String::with_capacity(2048);
     out.push_str("\x1b[H");
-    let card_height = 17usize;
+    let extra_rows =
+        usize::from(!card.hit_offsets_ms.is_empty()) + usize::from(card.weakest_section.is_some());
+    let card_height = 17usize + extra_rows;
     let top_pad = rows.saturating_sub(card_height) / 2;
     for _ in 0..top_pad {
         out.push_str("\x1b[K\n");
@@ -489,6 +644,42 @@ fn render_card(
         &strum_detail,
     );
 
+    if let Some((spark, mean, stddev)) = timing_histogram(&card.hit_offsets_ms) {
+        let mean_i = mean.round() as i32;
+        let sd_i = stddev.round() as i32;
+        let hist_line = format!("  Offset [{spark}] {mean_i:+}ms ±{sd_i}ms");
+        let hist_ink = if !color {
+            ""
+        } else if mean_i.abs() <= 10 {
+            "\x1b[1;92m"
+        } else if mean_i.abs() <= 25 {
+            "\x1b[93m"
+        } else {
+            "\x1b[91m"
+        };
+        box_row(
+            &mut out, pad, border_ink, hist_ink, reset, inner, &hist_line,
+        );
+    }
+
+    if let Some(weak) = &card.weakest_section {
+        let weak_line = format!(
+            "  Weakest     {} ({:.0}% · {} miss)",
+            truncate_chars(&weak.section.name, 20),
+            weak.hit_percent(),
+            weak.misses
+        );
+        box_row(
+            &mut out,
+            pad,
+            border_ink,
+            if color { "\x1b[93m" } else { "" },
+            reset,
+            inner,
+            &weak_line,
+        );
+    }
+
     // Bottom border
     let _ = write!(out, "{:pad$}{border_ink}╰", "");
     for _ in 0..inner {
@@ -497,14 +688,23 @@ fn render_card(
     let _ = writeln!(out, "╯{reset}\x1b[K");
 
     // Action footer
-    let exit_label = if library { "Back to library" } else { "Finish" };
+    let exit_label = if library { "Library" } else { "Finish" };
     let green = if color { "\x1b[1;92m" } else { "" };
+    let yellow = if color { "\x1b[1;93m" } else { "" };
     let red = if color { "\x1b[1;91m" } else { "" };
-    let _ = write!(
-        out,
-        "{:pad$}   {green}[Green / Enter]{reset} Retry    {red}[Red / Esc]{reset} {exit_label}\x1b[K\x1b[J",
-        ""
-    );
+    if card.weakest_section.is_some() {
+        let _ = write!(
+            out,
+            "{:pad$} {green}[Enter]{reset} Retry  {yellow}[P]{reset} Practice 75%  {red}[Esc]{reset} {exit_label}\x1b[K\x1b[J",
+            ""
+        );
+    } else {
+        let _ = write!(
+            out,
+            "{:pad$}   {green}[Green / Enter]{reset} Retry    {red}[Red / Esc]{reset} {exit_label}\x1b[K\x1b[J",
+            ""
+        );
+    }
     out
 }
 
@@ -517,7 +717,7 @@ pub fn screen(
     heading: &str,
     library: bool,
     theme: Theme,
-) -> Result<bool, String> {
+) -> Result<ResultsAction, String> {
     let outcome = if card.failed {
         RecordOutcome::Failed
     } else if !card.eligible {
@@ -525,8 +725,15 @@ pub fn screen(
     } else {
         match record_dir()
             .ok_or_else(|| io::Error::other("no user data directory"))
-            .and_then(|root| update(&root, key, card.points))
-        {
+            .and_then(|root| {
+                let prev = update(&root, key, card.points)?;
+                if prev.is_none_or(|p| card.points > p)
+                    && let Some(ghost) = &card.ghost
+                {
+                    save_ghost(&root, key, ghost);
+                }
+                Ok(prev)
+            }) {
             Ok(None) => RecordOutcome::FirstBest,
             Ok(Some(prev)) if card.points > prev => RecordOutcome::NewBest {
                 prev,
@@ -565,20 +772,202 @@ pub fn screen(
             .events(true, |_, before, held, _| {
                 let press = held.rising_edges(before);
                 if press.contains(FretMask::RED) {
-                    choice = Some(false);
+                    choice = Some(ResultsAction::Exit);
                 } else if press.contains(FretMask::GREEN) {
-                    choice = Some(true);
+                    choice = Some(ResultsAction::Retry);
+                } else if press.contains(FretMask::YELLOW)
+                    && let Some(weak) = &card.weakest_section
+                {
+                    choice = Some(ResultsAction::PracticeWeakest(weak.section.clone()));
                 }
             })
             .map_err(|e| e.to_string())?;
         if inputs.quit || batch.keys.contains(&KeyCode::Esc) {
-            return Ok(false);
+            return Ok(ResultsAction::Exit);
         }
         if batch.keys.contains(&KeyCode::Enter) {
-            return Ok(true);
+            return Ok(ResultsAction::Retry);
         }
-        if let Some(retry) = choice {
-            return Ok(retry);
+        if batch
+            .keys
+            .iter()
+            .any(|k| matches!(k, KeyCode::Char('p' | 'P')))
+            && let Some(weak) = &card.weakest_section
+        {
+            return Ok(ResultsAction::PracticeWeakest(weak.section.clone()));
+        }
+        if let Some(action) = choice {
+            return Ok(action);
+        }
+        if batch.resized {
+            redraw = true;
+        } else {
+            inputs.wait(None);
+        }
+    }
+}
+
+pub struct SetlistEntryResult {
+    pub title: String,
+    pub points: u64,
+    pub stars: u8,
+    pub grade: &'static str,
+    pub hit_percent: f64,
+    pub is_fc: bool,
+}
+
+pub fn render_setlist_card(
+    entries: &[SetlistEntryResult],
+    theme: Theme,
+    size: (u16, u16),
+    color: bool,
+) -> String {
+    let cols = usize::from(size.0).max(58);
+    let rows = usize::from(size.1);
+    let inner = 56usize;
+    let total_w = inner + 2;
+    let pad = cols.saturating_sub(total_w) / 2;
+    let stealth = theme.is_stealth();
+    let (border_ink, accent_ink, reset, dim_ink) = if !color {
+        ("", "", "", "")
+    } else if stealth {
+        ("\x1b[90m", "\x1b[1;32m", "\x1b[0m", "\x1b[2m")
+    } else {
+        (
+            theme.power_rail(),
+            theme.particle_ink(),
+            "\x1b[0m",
+            "\x1b[2m",
+        )
+    };
+
+    let total_score: u64 = entries.iter().map(|e| e.points).sum();
+    let total_stars: u32 = entries.iter().map(|e| u32::from(e.stars)).sum();
+    let max_stars = entries.len() as u32 * 5;
+    let avg_acc = if entries.is_empty() {
+        0.0
+    } else {
+        entries.iter().map(|e| e.hit_percent).sum::<f64>() / entries.len() as f64
+    };
+    let fcs = entries.iter().filter(|e| e.is_fc).count();
+
+    let shown = entries.len().min(8);
+    let card_height = 10 + shown;
+    let top_pad = rows.saturating_sub(card_height) / 2;
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("\x1b[H");
+    for _ in 0..top_pad {
+        out.push_str("\x1b[K\n");
+    }
+
+    let header = format!("SETLIST COMPLETE · {} songs", entries.len());
+    let dash_count = inner.saturating_sub(header.chars().count() + 3);
+    let _ = write!(out, "{:pad$}{border_ink}╭─ {header} ", "");
+    for _ in 0..dash_count {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╮{reset}\x1b[K");
+
+    let score_line = format!("  TOTAL SCORE    {} pts", format_commas(total_score));
+    box_row(
+        &mut out,
+        pad,
+        border_ink,
+        accent_ink,
+        reset,
+        inner,
+        &score_line,
+    );
+    let stats_line = format!(
+        "  STARS {total_stars}/{max_stars} ★   AVG ACC {avg_acc:5.1}%   FC {fcs}/{}",
+        entries.len()
+    );
+    box_row(
+        &mut out,
+        pad,
+        border_ink,
+        if color { "\x1b[1;93m" } else { "" },
+        reset,
+        inner,
+        &stats_line,
+    );
+
+    let _ = write!(out, "{:pad$}{border_ink}├", "");
+    for _ in 0..inner {
+        out.push('─');
+    }
+    let _ = writeln!(out, "┤{reset}\x1b[K");
+
+    for (idx, e) in entries.iter().take(shown).enumerate() {
+        let fc_tag = if e.is_fc { "★" } else { " " };
+        let line = format!(
+            "  {}. {:<24} {:>8} {:>2} {:>5.1}% {fc_tag}",
+            idx + 1,
+            truncate_chars(&e.title, 24),
+            format_commas(e.points),
+            e.grade,
+            e.hit_percent
+        );
+        box_row(
+            &mut out,
+            pad,
+            border_ink,
+            if color { "\x1b[1;97m" } else { "" },
+            reset,
+            inner,
+            &line,
+        );
+    }
+    if entries.len() > shown {
+        let more = format!("  … and {} more songs", entries.len() - shown);
+        box_row(&mut out, pad, border_ink, dim_ink, reset, inner, &more);
+    }
+
+    let _ = write!(out, "{:pad$}{border_ink}╰", "");
+    for _ in 0..inner {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╯{reset}\x1b[K");
+    let _ = write!(
+        out,
+        "{:pad$}   Enter / Green / Esc: Back to library\x1b[K\x1b[J",
+        ""
+    );
+    out
+}
+
+pub fn setlist_screen(
+    inputs: &mut Inputs,
+    entries: &[SetlistEntryResult],
+    theme: Theme,
+) -> Result<(), String> {
+    let color = crate::color_enabled();
+    let mut redraw = true;
+    loop {
+        if redraw {
+            let rendered = render_setlist_card(entries, theme, inputs.terminal_size(), color);
+            let mut out = io::stdout().lock();
+            out.write_all(rendered.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| e.to_string())?;
+            redraw = false;
+        }
+        let mut done = false;
+        let batch = inputs
+            .events(true, |_, before, held, _| {
+                let press = held.rising_edges(before);
+                if press.contains(FretMask::RED) || press.contains(FretMask::GREEN) {
+                    done = true;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if done
+            || inputs.quit
+            || batch.keys.contains(&KeyCode::Esc)
+            || batch.keys.contains(&KeyCode::Enter)
+        {
+            return Ok(());
         }
         if batch.resized {
             redraw = true;
@@ -645,6 +1034,9 @@ mod tests {
             timing: 96.4,
             eligible: true,
             failed: false,
+            hit_offsets_ms: vec![-8, 0, 5, 2],
+            weakest_section: None,
+            ghost: None,
         };
         assert!(fc.is_fc());
         assert_eq!(fc.rating(), (5, "S+"));
@@ -699,5 +1091,47 @@ mod tests {
             false,
         );
         assert!(fail_screen.contains("SONG FAILED") && fail_screen.contains("ROCK DEPLETED"));
+    }
+
+    #[test]
+    fn ghost_pace_histogram_and_weakest_section_compute_accurately() {
+        let ghost = PbGhost {
+            duration: 100.0,
+            scores: vec![1000, 2000, 3000, 4000],
+        };
+        assert_eq!(ghost.score_at(0.0), Some(0));
+        assert_eq!(ghost.score_at(25.0), Some(1000));
+        assert_eq!(ghost.score_at(50.0), Some(2000));
+        assert_eq!(ghost.score_at(62.5), Some(2500));
+        assert_eq!(ghost.score_at(100.0), Some(4000));
+
+        let (spark, mean, sd) = timing_histogram(&[-20, 0, 0, 20]).unwrap();
+        assert_eq!(spark.chars().count(), 17);
+        assert!(mean.abs() < 0.01);
+        assert!(sd > 10.0);
+
+        let sections = vec![
+            SongSection {
+                name: "Intro".into(),
+                start: 0.0,
+                end: 10.0,
+            },
+            SongSection {
+                name: "Solo".into(),
+                start: 10.0,
+                end: 20.0,
+            },
+        ];
+        let results = vec![
+            (2.0, true),
+            (4.0, true),
+            (12.0, true),
+            (14.0, false),
+            (16.0, false),
+        ];
+        let weak = weakest_section(&sections, &results).unwrap();
+        assert_eq!(weak.section.name, "Solo");
+        assert_eq!(weak.hits, 1);
+        assert_eq!(weak.misses, 2);
     }
 }
