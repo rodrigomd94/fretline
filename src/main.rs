@@ -1,3 +1,4 @@
+mod art;
 mod attach;
 mod audio;
 mod browser;
@@ -8,11 +9,14 @@ mod guitar;
 mod input;
 mod instrument;
 mod playback;
+mod record;
 mod remote;
 mod render;
 mod results;
 mod session;
 mod settings;
+mod tab;
+mod theme;
 
 use std::{
     env, fs,
@@ -22,6 +26,9 @@ use std::{
 };
 
 use instrument::{DIFFICULTIES, Instrument, Parts};
+use serde::Serialize;
+use session::PlayOptions;
+use theme::Theme;
 
 pub fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
@@ -55,7 +62,23 @@ pub fn clean_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn inspect(dir: &Path) -> Result<(), String> {
+#[derive(Serialize)]
+struct InspectPart {
+    instrument: String,
+    difficulty: &'static str,
+    notes: usize,
+}
+
+#[derive(Serialize)]
+struct InspectReport {
+    title: Option<String>,
+    artist: Option<String>,
+    hash: String,
+    parts: Vec<InspectPart>,
+    audio: Vec<String>,
+}
+
+fn inspect(dir: &Path, json: bool) -> Result<(), String> {
     let mut chart = chart::load_chart(dir)?;
     chart::apply_song_ini(dir, &mut chart.meta)?;
     let mut audio = Vec::new();
@@ -74,24 +97,34 @@ fn inspect(dir: &Path) -> Result<(), String> {
         }
     }
     audio.sort();
-    println!(
-        "Title: {}",
-        chart
-            .meta
-            .name
-            .as_deref()
-            .map(clean_text)
-            .unwrap_or_else(|| "(unknown)".into())
-    );
-    println!(
-        "Artist: {}",
-        chart
-            .meta
-            .artist
-            .as_deref()
-            .map(clean_text)
-            .unwrap_or_else(|| "(unknown)".into())
-    );
+    let title = chart.meta.name.as_deref().map(clean_text);
+    let artist = chart.meta.artist.as_deref().map(clean_text);
+    if json {
+        let mut parts = Vec::new();
+        for (part, levels) in chart.tracks {
+            for (difficulty, ticks) in DIFFICULTIES.iter().zip(levels) {
+                if !ticks.is_empty() {
+                    parts.push(InspectPart {
+                        instrument: part.to_string(),
+                        difficulty,
+                        notes: ticks.len(),
+                    });
+                }
+            }
+        }
+        let report = InspectReport {
+            title,
+            artist,
+            hash: format!("{:016x}", chart.hash),
+            parts,
+            audio,
+        };
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    println!("Title: {}", title.as_deref().unwrap_or("(unknown)"));
+    println!("Artist: {}", artist.as_deref().unwrap_or("(unknown)"));
     if chart.tracks.is_empty() {
         println!("No supported five-fret parts found");
     }
@@ -120,36 +153,130 @@ pub struct Riff {
     pub passes: u32,
 }
 
-fn options(args: &[String]) -> Result<(Option<&str>, Option<Riff>), String> {
-    let (level, rest) = match args.split_first() {
-        Some((s, rest)) if !s.starts_with('-') => (Some(s.as_str()), rest),
-        _ => (None, args),
+fn parse_seconds(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .ok_or_else(|| "expected nonnegative seconds".into())
+}
+
+struct ParsedPlayArgs<'a> {
+    level: Option<&'a str>,
+    riff: Option<Riff>,
+    opts: PlayOptions,
+}
+
+fn parse_play_args(args: &[String]) -> Result<ParsedPlayArgs<'_>, String> {
+    let mut i = 0;
+    let level = if args.first().is_some_and(|s| !s.starts_with('-')) {
+        i = 1;
+        Some(args[0].as_str())
+    } else {
+        None
     };
-    if rest.is_empty() {
-        return Ok((level, None));
+    let mut riff = None;
+    let mut opts = PlayOptions::default();
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            "--theme" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--theme requires default, crt, amber, synthwave, or stealth")?;
+                opts.theme = Some(
+                    Theme::parse(raw)
+                        .ok_or("--theme must be default, crt, amber, synthwave, or stealth")?,
+                );
+                i += 2;
+            }
+            "--record" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or("--record requires a .cast output path")?;
+                opts.record = Some(PathBuf::from(path));
+                i += 2;
+            }
+            "--loop" => {
+                if riff.is_some() {
+                    return Err("duplicate --loop option".into());
+                }
+                let start = parse_seconds(
+                    args.get(i + 1)
+                        .ok_or("expected --loop START END [PASSES]")?,
+                )?;
+                let end = parse_seconds(
+                    args.get(i + 2)
+                        .ok_or("expected --loop START END [PASSES]")?,
+                )?;
+                if end <= start {
+                    return Err("loop end must be after start".into());
+                }
+                i += 3;
+                let passes = if args.get(i).is_some_and(|s| !s.starts_with('-')) {
+                    let n = args[i].parse::<u32>().map_err(|_| "invalid pass count")?;
+                    i += 1;
+                    n
+                } else {
+                    3
+                };
+                if passes == 0 {
+                    return Err("loop needs at least one pass".into());
+                }
+                riff = Some(Riff { start, end, passes });
+            }
+            _ => {
+                return Err(
+                    "expected [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast] [--json]"
+                        .into(),
+                );
+            }
+        }
     }
-    if !(rest.len() == 3 || rest.len() == 4) || rest[0] != "--loop" {
-        return Err("expected [difficulty] [--loop START END [PASSES]]".into());
+    Ok(ParsedPlayArgs { level, riff, opts })
+}
+
+#[derive(Debug, PartialEq)]
+struct ParsedTabArgs<'a> {
+    part: Option<Instrument>,
+    level: Option<&'a str>,
+    range: Option<(f64, f64)>,
+}
+
+fn parse_tab_args(args: &[String]) -> Result<ParsedTabArgs<'_>, String> {
+    let mut i = 0;
+    let part = args.get(i).and_then(|s| Instrument::from_cli(s));
+    if part.is_some() {
+        i += 1;
     }
-    let seconds = |s: &str| {
-        s.parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.)
-            .ok_or("expected nonnegative seconds")
+    let level = if args
+        .get(i)
+        .is_some_and(|s| DIFFICULTIES.iter().any(|d| d.eq_ignore_ascii_case(s)))
+    {
+        let lvl = args[i].as_str();
+        i += 1;
+        Some(lvl)
+    } else {
+        None
     };
-    let start = seconds(&rest[1])?;
-    let end = seconds(&rest[2])?;
-    if end <= start {
-        return Err("loop end must be after start".into());
-    }
-    let passes = rest
-        .get(3)
-        .map_or(Ok(3), |s| s.parse::<u32>())
-        .map_err(|_| "invalid pass count")?;
-    if passes == 0 {
-        return Err("loop needs at least one pass".into());
-    }
-    Ok((level, Some(Riff { start, end, passes })))
+    let rest = &args[i..];
+    let range = match rest {
+        [] => None,
+        [start, end] => {
+            let s = parse_seconds(start)?;
+            let e = parse_seconds(end)?;
+            if e <= s {
+                return Err("tab end must be after start".into());
+            }
+            Some((s, e))
+        }
+        _ => {
+            return Err("Usage: fretline tab <song-folder> [part] [difficulty] [START END]".into());
+        }
+    };
+    Ok(ParsedTabArgs { part, level, range })
 }
 
 const HELP: &str = "\
@@ -157,23 +284,29 @@ fretline — Linux terminal five-fret rhythm game
 
 Usage:
   fretline browse [library-folder|server-url]
-  fretline play <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]]
-  fretline preview <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]]
-  fretline inspect <song-folder>
+  fretline play <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast] [--json]
+  fretline preview <song-folder> [lead|bass|rhythm|coop] [difficulty] [--loop START END [PASSES]] [--theme NAME] [--record FILE.cast]
+  fretline inspect [--json] <song-folder>
+  fretline tab <song-folder> [lead|bass|rhythm|coop] [difficulty] [START END]
   fretline calibrate
   fretline server [server-url|off]
-  fretline attach --player 2
+  fretline attach --player 2 [--addr HOST:PORT]
   fretline --version | -V
   fretline --help | -h
 
+Themes:
+  default, crt, amber, synthwave, stealth
+
 Environment variables:
-  FRETLINE_KEYBOARD_ONLY=1   Skip guitar discovery and mapping
-  FRETLINE_JOYSTICK=PATH     Explicit /dev/input/jsN controller device
-  FRETLINE_REMAP=1           Replace saved controller bindings on launch
-  FRETLINE_SCROLL=8..30      Highway scroll speed in rows/sec (default: 20)
-  FRETLINE_FPS=15..120       Target redraw rate (default: 60)
-  FRETLINE_OFFSET_MS=MS      Override saved audio offset (-2000..2000)
-  NO_COLOR=1                 Disable terminal lane colors";
+  FRETLINE_KEYBOARD_ONLY=1    Skip guitar discovery and mapping
+  FRETLINE_JOYSTICK=PATH      Explicit /dev/input/jsN controller device
+  FRETLINE_REMAP=1            Replace saved controller bindings on launch
+  FRETLINE_SCROLL=8..30       Highway scroll speed in rows/sec (default: 20)
+  FRETLINE_FPS=15..120        Target redraw rate (default: 60)
+  FRETLINE_OFFSET_MS=MS       Override saved audio offset (-2000..2000)
+  FRETLINE_THEME=NAME         Override saved theme (default/crt/amber/synthwave/stealth)
+  FRETLINE_ATTACH_ADDR=H:P    Also accept TCP P2 display connections (for SSH/LAN)
+  NO_COLOR=1                  Disable terminal lane colors";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -188,27 +321,63 @@ fn main() -> ExitCode {
         }
         (Some(cmd), None) if cmd == "calibrate" => calibrate::run(),
         (Some(cmd), arg) if cmd == "server" && args.len() == 0 => remote::configure(arg.as_deref()),
-        (Some(cmd), Some(flag))
-            if cmd == "attach"
-                && flag == "--player"
-                && args.len() == 1
-                && args.next().is_some_and(|s| s == "2") =>
-        {
-            attach::run()
+        (Some(cmd), Some(flag)) if cmd == "attach" && flag == "--player" => {
+            let rest: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["2"] => attach::run(None),
+                ["2", "--addr", addr] => attach::run(Some(addr)),
+                _ => Err("Usage: fretline attach --player 2 [--addr HOST:PORT]".into()),
+            }
         }
         (Some(cmd), dir) if cmd == "browse" && args.len() == 0 => {
             browser::run(dir.as_deref().map(Path::new))
         }
-        (Some(cmd), Some(dir)) if cmd == "inspect" && args.len() == 0 => inspect(Path::new(&dir)),
+        (Some(cmd), Some(first)) if cmd == "inspect" => {
+            let second = args.next();
+            if args.len() != 0 {
+                Err("Usage: fretline inspect [--json] <song-folder>".into())
+            } else if first == "--json" {
+                match second {
+                    Some(dir) => inspect(Path::new(&dir), true),
+                    None => Err("Usage: fretline inspect [--json] <song-folder>".into()),
+                }
+            } else if second.as_deref() == Some(std::ffi::OsStr::new("--json")) {
+                inspect(Path::new(&first), true)
+            } else if second.is_none() {
+                inspect(Path::new(&first), false)
+            } else {
+                Err("Usage: fretline inspect [--json] <song-folder>".into())
+            }
+        }
+        (Some(cmd), Some(dir)) if cmd == "tab" => {
+            let opts: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            parse_tab_args(&opts).and_then(|parsed| {
+                tab::run(Path::new(&dir), parsed.part, parsed.level, parsed.range)
+            })
+        }
         (Some(cmd), Some(dir)) if cmd == "preview" || cmd == "play" => {
             let opts: Vec<_> = args.map(|s| s.to_string_lossy().into_owned()).collect();
             let part = opts.first().and_then(|s| Instrument::from_cli(s));
-            options(&opts[usize::from(part.is_some())..]).and_then(|(level, riff)| {
-                session::run(Path::new(&dir), cmd == "play", part, level, riff)
+            parse_play_args(&opts[usize::from(part.is_some())..]).and_then(|parsed| {
+                session::run(
+                    Path::new(&dir),
+                    cmd == "play",
+                    part,
+                    parsed.level,
+                    parsed.riff,
+                    parsed.opts,
+                )
             })
         }
         _ => {
-            eprintln!("Usage: fretline <browse|play|preview|inspect|calibrate|server|attach> ...");
+            eprintln!(
+                "Usage: fretline <browse|play|preview|inspect|tab|calibrate|server|attach> ..."
+            );
             eprintln!("Run `fretline --help` for full usage.");
             return ExitCode::from(2);
         }
@@ -227,35 +396,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_loop_options_and_rejects_invalid_ranges() {
+    fn parses_play_loop_theme_record_and_json_options() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert_eq!(options(&s(&[])).unwrap(), (None, None));
-        assert_eq!(options(&s(&["expert"])).unwrap(), (Some("expert"), None));
+        let empty = s(&[]);
+        let p = parse_play_args(&empty).unwrap();
         assert_eq!(
-            options(&s(&["hard", "--loop", "10", "20"])).unwrap(),
-            (
-                Some("hard"),
-                Some(Riff {
-                    start: 10.0,
-                    end: 20.0,
-                    passes: 3
-                })
-            )
+            (p.level, p.riff, p.opts.theme, p.opts.json),
+            (None, None, None, false)
         );
+
+        let full = s(&[
+            "hard",
+            "--loop",
+            "10",
+            "20",
+            "--theme",
+            "synthwave",
+            "--record",
+            "demo.cast",
+            "--json",
+        ]);
+        let p = parse_play_args(&full).unwrap();
+        assert_eq!(p.level, Some("hard"));
         assert_eq!(
-            options(&s(&["--loop", "5.5", "12", "1"])).unwrap(),
-            (
-                None,
-                Some(Riff {
-                    start: 5.5,
-                    end: 12.0,
-                    passes: 1
-                })
-            )
+            p.riff,
+            Some(Riff {
+                start: 10.0,
+                end: 20.0,
+                passes: 3
+            })
         );
-        assert!(options(&s(&["--loop", "20", "10"])).is_err());
-        assert!(options(&s(&["--loop", "10", "20", "0"])).is_err());
-        assert!(options(&s(&["--loop", "-1", "5"])).is_err());
-        assert!(options(&s(&["--bad"])).is_err());
+        assert_eq!(p.opts.theme, Some(Theme::Synthwave));
+        assert_eq!(p.opts.record, Some(PathBuf::from("demo.cast")));
+        assert!(p.opts.json);
+
+        let one_pass = s(&["--loop", "5.5", "12", "1"]);
+        let p = parse_play_args(&one_pass).unwrap();
+        assert_eq!(
+            p.riff,
+            Some(Riff {
+                start: 5.5,
+                end: 12.0,
+                passes: 1
+            })
+        );
+        assert!(parse_play_args(&s(&["--loop", "20", "10"])).is_err());
+        assert!(parse_play_args(&s(&["--loop", "10", "20", "0"])).is_err());
+        assert!(parse_play_args(&s(&["--loop", "-1", "5"])).is_err());
+        assert!(parse_play_args(&s(&["--theme", "unknown"])).is_err());
+        assert!(parse_play_args(&s(&["--bad"])).is_err());
+    }
+
+    #[test]
+    fn parses_tab_arguments() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let a = s(&[]);
+        assert_eq!(
+            parse_tab_args(&a).unwrap(),
+            ParsedTabArgs {
+                part: None,
+                level: None,
+                range: None
+            }
+        );
+        let b = s(&["bass", "hard", "20", "30"]);
+        assert_eq!(
+            parse_tab_args(&b).unwrap(),
+            ParsedTabArgs {
+                part: Some(Instrument::Bass),
+                level: Some("hard"),
+                range: Some((20.0, 30.0))
+            }
+        );
+        let c = s(&["10", "25"]);
+        assert_eq!(
+            parse_tab_args(&c).unwrap(),
+            ParsedTabArgs {
+                part: None,
+                level: None,
+                range: Some((10.0, 25.0))
+            }
+        );
+        assert!(parse_tab_args(&s(&["30", "20"])).is_err());
     }
 }

@@ -114,6 +114,39 @@ pub struct FretFlash {
     pub bright: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectKind {
+    Perfect, // ON TIME hit (|error| <= 25 ms)
+    Hit,
+    Miss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneEffect {
+    pub kind: EffectKind,
+    pub age_ms: u16,
+    pub open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultEventKind {
+    Up,
+    Down,
+    Milestone(usize),
+}
+
+#[derive(Clone, Copy)]
+struct MultEvent {
+    kind: MultEventKind,
+    at: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RockChange {
+    Up,
+    Down,
+}
+
 #[derive(Default)]
 pub struct Game {
     pub practice: bool,
@@ -124,6 +157,9 @@ pub struct Game {
     pub fail_enabled: bool,
     next: usize,
     pub hits: usize,
+    pub perfect_hits: usize,
+    pub early_hits: usize,
+    pub late_hits: usize,
     pub misses: usize,
     pub streak: usize,
     pub best_combo: usize,
@@ -131,6 +167,7 @@ pub struct Game {
     timing_points: u64,
     last: Option<Pulse>,
     fret_pulses: [Option<Pulse>; 5],
+    mult_event: Option<MultEvent>,
     active: Vec<Hold>,
     pub completed: usize,
     pub dropped: usize,
@@ -140,7 +177,10 @@ pub struct Game {
     pub strums: StrumStats,
 }
 
-pub struct RockMeter(u8);
+pub struct RockMeter {
+    value: u8,
+    last_change: Option<(RockChange, f64)>,
+}
 
 #[derive(Default)]
 pub struct StarPower {
@@ -194,28 +234,44 @@ impl StarPower {
 
 impl Default for RockMeter {
     fn default() -> Self {
-        Self(50)
+        Self {
+            value: 50,
+            last_change: None,
+        }
     }
 }
 
 impl RockMeter {
     pub const fn percent(&self) -> u8 {
-        self.0
+        self.value
     }
-    fn hit(&mut self) {
-        self.0 = (self.0 + 2).min(100);
+
+    fn hit_at(&mut self, at: f64) {
+        self.value = (self.value + 2).min(100);
+        self.last_change = Some((RockChange::Up, at));
     }
-    fn miss(&mut self) {
-        self.0 = self.0.saturating_sub(5);
+
+    fn miss_at(&mut self, at: f64) {
+        self.value = self.value.saturating_sub(5);
+        self.last_change = Some((RockChange::Down, at));
+    }
+
+    /// Recent direction and age (ms) when the rock meter just rose or dropped.
+    pub fn change(&self, now: f64) -> Option<(RockChange, u16)> {
+        let (kind, at) = self.last_change?;
+        let age = now - at;
+        (0.0..0.22)
+            .contains(&age)
+            .then_some((kind, (age * 1000.0) as u16))
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct StrumStats {
-    early: usize,
-    late: usize,
-    wrong: usize,
-    extra: usize,
+    pub early: usize,
+    pub late: usize,
+    pub wrong: usize,
+    pub extra: usize,
 }
 
 impl std::fmt::Display for StrumStats {
@@ -242,6 +298,10 @@ impl Game {
             self.power.now = now;
             self.power.until = Some(now + self.power.bank * StarPower::SECONDS_FULL);
             self.power.bank = 0.;
+            self.mult_event = Some(MultEvent {
+                kind: MultEventKind::Up,
+                at: now,
+            });
         }
     }
 
@@ -278,8 +338,32 @@ impl Game {
         self.timing_points as f64 / (self.hits + self.misses).max(1) as f64 / 10.
     }
 
+    pub fn note_accuracy(&self) -> Option<f64> {
+        let total = self.hits + self.misses;
+        (total > 0).then(|| self.hits as f64 * 100.0 / total as f64)
+    }
+
+    /// Recent multiplier tier-up, combo-break, or 50-note milestone event for HUD effects.
+    pub fn mult_event(&self, now: f64) -> Option<(MultEventKind, u16)> {
+        let ev = self.mult_event?;
+        let window = match ev.kind {
+            MultEventKind::Milestone(_) => 0.70,
+            MultEventKind::Up | MultEventKind::Down => 0.36,
+        };
+        let age = now - ev.at;
+        (0.0..window)
+            .contains(&age)
+            .then_some((ev.kind, (age * 1000.0) as u16))
+    }
+
     pub fn holding(&self, note: usize, lane: usize) -> bool {
         self.active.iter().any(|h| h.note == note && h.lane == lane)
+    }
+
+    pub fn is_holding_lane(&self, lane: usize) -> bool {
+        self.active
+            .iter()
+            .any(|h| h.lane == lane || h.lane == OPEN_LANE)
     }
 
     pub fn dead_tail(&self, note: usize, lane: usize) -> bool {
@@ -315,6 +399,35 @@ impl Game {
             hit: matches!(p.judgment, Judgment::Hit(_)),
             bright: age < 0.065,
         })
+    }
+
+    /// Rich per-lane hit/miss animation state for Braille flames, shockwaves, and shatter.
+    pub fn lane_effect(&self, lane: usize, now: f64) -> Option<LaneEffect> {
+        let p = self.fret_pulses[lane]?;
+        let age = now - p.at;
+        if !(0.0..0.19).contains(&age) {
+            return None;
+        }
+        let kind = match p.judgment {
+            Judgment::Hit(ms) if ms.abs() <= 25 => EffectKind::Perfect,
+            Judgment::Hit(_) => EffectKind::Hit,
+            _ => EffectKind::Miss,
+        };
+        Some(LaneEffect {
+            kind,
+            age_ms: (age * 1000.0) as u16,
+            open: p.lanes.is_open(),
+        })
+    }
+
+    /// Age in ms of a recent mistake (0..100 ms) for subtle highway recoil, red rail tint, and hit-line trough.
+    pub fn miss_age_ms(&self, now: f64) -> Option<u16> {
+        let p = self.last?;
+        if matches!(p.judgment, Judgment::Hit(_)) {
+            return None;
+        }
+        let age = now - p.at;
+        (0.0..0.10).contains(&age).then_some((age * 1000.0) as u16)
     }
 
     fn advance_holds(&mut self, now: f64) {
@@ -362,8 +475,14 @@ impl Game {
             if let Some(phrase) = n.star {
                 self.power.broken.insert(phrase.id);
             }
+            if self.streak >= 10 {
+                self.mult_event = Some(MultEvent {
+                    kind: MultEventKind::Down,
+                    at: n.at + WINDOW,
+                });
+            }
             self.streak = 0;
-            self.rock.miss();
+            self.rock.miss_at(n.at + WINDOW);
             self.signal(n.at + WINDOW, n.mask, Judgment::Miss);
             if self.failed() {
                 return;
@@ -408,12 +527,24 @@ impl Game {
                 || (!n.mask.matches_held(before)
                     && (n.kind == Kind::Tap || (n.kind == Kind::Hopo && self.streak > 0))))
         {
+            let prev_mult = self.multiplier();
             self.last_expired = None;
             self.next += 1;
             self.hits += 1;
-            self.rock.hit();
+            self.rock.hit_at(now);
             self.streak += 1;
             self.best_combo = self.best_combo.max(self.streak);
+            if self.streak.is_multiple_of(50) {
+                self.mult_event = Some(MultEvent {
+                    kind: MultEventKind::Milestone(self.streak),
+                    at: now,
+                });
+            } else if self.multiplier() > prev_mult {
+                self.mult_event = Some(MultEvent {
+                    kind: MultEventKind::Up,
+                    at: now,
+                });
+            }
             let precision = (1000. * (1. - (now - n.at).abs() / WINDOW))
                 .clamp(0., 1000.)
                 .round() as u64;
@@ -429,11 +560,15 @@ impl Game {
                 self.power.gain(0.25);
                 self.power.collected_at = Some(now);
             }
-            self.signal(
-                now,
-                n.mask,
-                Judgment::Hit(((now - n.at) * 1000.).round() as i32),
-            );
+            let err_ms = ((now - n.at) * 1000.).round() as i32;
+            if err_ms.abs() <= 25 {
+                self.perfect_hits += 1;
+            } else if err_ms < 0 {
+                self.early_hits += 1;
+            } else {
+                self.late_hits += 1;
+            }
+            self.signal(now, n.mask, Judgment::Hit(err_ms));
             self.auto_strum_until = (!strum).then_some(n.at + WINDOW);
             if !n.sustain_mask.is_empty() {
                 let start_beats = self.tempo.beats_at_time(n.at);
@@ -475,6 +610,12 @@ impl Game {
         } else {
             self.strums.extra += 1;
             self.signal(now, held, Judgment::ExtraStrum);
+        }
+        if self.streak >= 10 {
+            self.mult_event = Some(MultEvent {
+                kind: MultEventKind::Down,
+                at: now,
+            });
         }
         self.streak = 0;
     }
@@ -545,7 +686,7 @@ mod tests {
         }
         let mut meter = RockMeter::default();
         for _ in 0..100 {
-            meter.hit();
+            meter.hit_at(1.0);
         }
         assert_eq!(meter.percent(), 100);
     }

@@ -6,6 +6,7 @@ use crate::{
     input::{CouchInputs, Inputs, wait_slice},
     instrument::{FretMask, Selection},
     playback::{ClockAnchor, PlaybackTick, Stop, playback},
+    theme::Theme,
 };
 use crossterm::event::KeyCode;
 use std::{
@@ -91,6 +92,7 @@ fn run(
     chart.timing.offset += f64::from(crate::calibrate::offset_ms()?) / 1000.;
     let audio = SongAudio::for_library(dir, stream)?;
     let mode = crate::settings::mode()?;
+    let theme = crate::settings::theme()?;
     let rate = scroll_rate()?;
     let color = crate::color_enabled();
     let load = |choice: Selection, device: String| {
@@ -146,6 +148,7 @@ fn run(
                     now,
                     rate,
                     color,
+                    theme,
                 };
                 let attached = display.as_mut().is_some_and(|d| {
                     d.tick(|size, bytes| frame.draw(bytes, &mut scratch, size, Some(1)))
@@ -262,6 +265,7 @@ struct CouchFrame<'a> {
     now: f64,
     rate: u8,
     color: bool,
+    theme: Theme,
 }
 
 impl CouchFrame<'_> {
@@ -278,6 +282,7 @@ impl CouchFrame<'_> {
             now,
             rate,
             color,
+            theme,
         } = *self;
         buf.panel_line.clear();
         let _ = write!(
@@ -329,6 +334,7 @@ impl CouchFrame<'_> {
                 }),
                 BoardLayout {
                     color,
+                    theme,
                     rows_per_second: rate,
                     count,
                     pad: 0,
@@ -417,6 +423,7 @@ mod tests {
             now: 1.,
             rate: 20,
             color: false,
+            theme: Theme::Default,
         };
         frame
             .draw(&mut screen, &mut scratch, MIN_SIZE, None)

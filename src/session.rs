@@ -1,24 +1,52 @@
-//! Solo playback, practice drill, pause menu, and resume countdown.
+//! Solo playback, practice drill, pause menu, replay recording, and resume countdown.
 use std::{
     fmt::Write as _,
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use crossterm::event::KeyCode;
+use serde::Serialize;
 
 use crate::{
     DIFFICULTIES, Instrument, Riff,
     audio::SongAudio,
-    chart::{Chart, TempoMap, calibrated_timeline},
+    chart::{Chart, TempoMap, apply_song_ini, calibrated_timeline},
     game::{Game, Mode, Note},
     input::{Inputs, wait_slice},
     instrument::{FretMask, Selection},
     playback::{DirectScreen, PlaybackTick, Stop, playback},
+    record::{CastRecorder, TitleBar},
     render::{BoardBuf, HighwayView, PlayerHud, frame, scroll_rate},
     results::ResultCard,
+    theme::Theme,
 };
+
+#[derive(Default)]
+pub struct PlayOptions {
+    pub theme: Option<Theme>,
+    pub record: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Serialize)]
+struct RunSummary<'a> {
+    title: &'a str,
+    instrument: String,
+    difficulty: &'static str,
+    mode: &'static str,
+    score: u64,
+    hits: usize,
+    misses: usize,
+    hit_percent: f64,
+    timing_percent: f64,
+    best_combo: usize,
+    completed_holds: usize,
+    dropped_holds: usize,
+    failed: bool,
+    eligible: bool,
+}
 
 pub fn run(
     dir: &Path,
@@ -26,13 +54,25 @@ pub fn run(
     part: Option<Instrument>,
     level: Option<&str>,
     riff: Option<Riff>,
+    opts: PlayOptions,
 ) -> Result<(), String> {
+    let mut chart = crate::chart::load_chart(dir)?;
+    let _ = apply_song_ini(dir, &mut chart.meta);
+    let song_title = match (&chart.meta.artist, &chart.meta.name) {
+        (Some(a), Some(n)) => format!("{a} — {n}"),
+        (None, Some(n)) => n.clone(),
+        _ => dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    };
     let Chart {
         tracks,
         timing,
         hash,
         ..
-    } = crate::chart::load_chart(dir)?;
+    } = chart;
     let parts: Vec<_> = tracks.keys().copied().collect();
     let first = *parts.first().ok_or("no supported five-fret parts")?;
     let interactive = playable && io::stdin().is_terminal();
@@ -81,37 +121,96 @@ pub fn run(
             n.clamp_ends(r.end);
         }
     }
+    let theme = match opts.theme {
+        Some(t) => t,
+        None => crate::settings::theme()?,
+    };
     let audio = SongAudio::discover(dir)?;
     let mut guitar = playable
         .then(Inputs::connect)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let _screen = DirectScreen::enter().map_err(|e| e.to_string())?;
+    let mut recorder = if let Some(path) = &opts.record {
+        let (w, h) = guitar
+            .as_ref()
+            .map(Inputs::terminal_size)
+            .filter(|&s| s != (0, 0))
+            .unwrap_or_else(|| crossterm::terminal::size().unwrap_or((96, 28)));
+        let title = format!("Fretline — {song_title} ({choice})");
+        Some(CastRecorder::open(path, w, h, &title).map_err(|e| format!("record: {e}"))?)
+    } else {
+        None
+    };
+
+    let screen = DirectScreen::enter().map_err(|e| e.to_string())?;
+    let mut last_card = None;
     if riff.is_none()
         && let Some(input) = &mut guitar
     {
-        full_session(hash, &audio, &tempo, &notes, choice, input, false)?;
-        return Ok(());
-    }
-    for pass in 1..=riff.map_or(1, |r| r.passes) {
-        let heading = riff.map_or_else(
-            || choice.to_string(),
-            |r| format!("{choice}   LOOP {pass}/{}", r.passes),
-        );
-        if play_pass(
+        last_card = full_session(
+            hash,
             &audio,
             &tempo,
             &notes,
-            &heading,
-            guitar.as_mut(),
-            riff,
+            choice,
+            input,
             false,
-            crate::settings::mode()?,
-        )?
-        .is_none()
-        {
-            break;
+            theme,
+            &song_title,
+            recorder.as_mut(),
+        )?;
+    } else {
+        let mut active_theme = theme;
+        for pass in 1..=riff.map_or(1, |r| r.passes) {
+            let heading = riff.map_or_else(
+                || choice.to_string(),
+                |r| format!("{choice}   LOOP {pass}/{}", r.passes),
+            );
+            let card = play_pass(
+                &audio,
+                &tempo,
+                &notes,
+                &heading,
+                guitar.as_mut(),
+                riff,
+                false,
+                crate::settings::mode()?,
+                &mut active_theme,
+                &song_title,
+                recorder.as_mut(),
+            )?;
+            if card.is_none() {
+                break;
+            }
+            last_card = card;
         }
+    }
+    drop(screen);
+    if let Some(rec) = &mut recorder {
+        rec.flush().map_err(|e| e.to_string())?;
+    }
+    if opts.json
+        && let Some(card) = last_card
+    {
+        let total = (card.hits + card.misses).max(1) as f64;
+        let summary = RunSummary {
+            title: &song_title,
+            instrument: choice.part.to_string(),
+            difficulty: DIFFICULTIES[choice.level],
+            mode: card.mode.name(),
+            score: card.points,
+            hits: card.hits,
+            misses: card.misses,
+            hit_percent: (10000.0 * card.hits as f64 / total).round() / 100.0,
+            timing_percent: (card.timing * 100.0).round() / 100.0,
+            best_combo: card.best,
+            completed_holds: card.completed,
+            dropped_holds: card.dropped,
+            failed: card.failed,
+            eligible: card.eligible,
+        };
+        let json = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+        println!("{json}");
     }
     Ok(())
 }
@@ -171,9 +270,14 @@ pub fn play_selected(
         .ok_or("Selected track is no longer available")?;
     let (tempo, notes) = calibrated_timeline(chart.timing.clone(), track)?;
     let audio = SongAudio::for_library(dir, stream)?;
-    full_session(chart.hash, &audio, &tempo, &notes, choice, guitar, true)
+    let theme = crate::settings::theme()?;
+    let title = chart.meta.name.as_deref().unwrap_or("Fretline").to_owned();
+    full_session(
+        chart.hash, &audio, &tempo, &notes, choice, guitar, true, theme, &title, None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn full_session(
     chart_hash: u64,
     audio: &SongAudio,
@@ -182,6 +286,9 @@ fn full_session(
     choice: Selection,
     guitar: &mut Inputs,
     library: bool,
+    mut theme: Theme,
+    song_title: &str,
+    mut recorder: Option<&mut CastRecorder>,
 ) -> Result<Option<ResultCard>, String> {
     let mode = crate::settings::mode()?;
     let key = crate::results::key_from_hash(chart_hash, choice, mode);
@@ -196,11 +303,22 @@ fn full_session(
             None,
             library,
             mode,
+            &mut theme,
+            song_title,
+            recorder.as_deref_mut(),
         )?
         else {
             return Ok(None);
         };
-        if !crate::results::screen(guitar, &card, &key, &choice.to_string(), library)? {
+        if !crate::results::screen(
+            guitar,
+            &card,
+            &key,
+            song_title,
+            &choice.to_string(),
+            library,
+            theme,
+        )? {
             return Ok(Some(card));
         }
     }
@@ -209,8 +327,10 @@ fn full_session(
 struct Segment<'a> {
     notes: &'a [Note],
     heading: &'a str,
+    song_title: &'a str,
     start: f64,
     end: Option<f64>,
+    theme: Theme,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,13 +343,20 @@ fn play_pass(
     riff: Option<Riff>,
     library: bool,
     mode: Mode,
+    theme: &mut Theme,
+    song_title: &str,
+    mut recorder: Option<&mut CastRecorder>,
 ) -> Result<Option<ResultCard>, String> {
     let begin = riff.map_or(0., |r| r.start);
     let end = riff.map(|r| r.end);
+    let song_len = end
+        .unwrap_or_else(|| notes.last().map_or(0., |n| n.visible_until))
+        .max(1.0);
+    let fail_enabled = guitar.is_some() && riff.is_none() && crate::settings::fail_enabled()?;
     let mut song_at = begin;
     let mut game = Game::new(mode, tempo.clone());
     game.practice = riff.is_some();
-    game.fail_enabled = guitar.is_some() && riff.is_none() && crate::settings::fail_enabled()?;
+    game.fail_enabled = fail_enabled;
     let mut practiced = riff.is_some();
     if let Some(g) = &mut guitar {
         g.clear_keys();
@@ -243,11 +370,14 @@ fn play_pass(
                 Segment {
                     notes: &d.notes,
                     heading: &label,
+                    song_title,
                     start: d.at,
                     end: Some(d.end),
+                    theme: *theme,
                 },
                 guitar.as_deref_mut(),
                 &mut d.game,
+                recorder.as_deref_mut(),
             )?
         } else {
             segment(
@@ -255,11 +385,14 @@ fn play_pass(
                 Segment {
                     notes,
                     heading,
+                    song_title,
                     start: song_at,
                     end,
+                    theme: *theme,
                 },
                 guitar.as_deref_mut(),
                 &mut game,
+                recorder.as_deref_mut(),
             )?
         };
         match result {
@@ -272,7 +405,7 @@ fn play_pass(
                     } else {
                         practice = None;
                         if let Some(input) = guitar.as_deref_mut() {
-                            if !countdown_solo(input)? {
+                            if !countdown_solo(input, *theme)? {
                                 return Ok(None);
                             }
                             input.clear_keys();
@@ -286,7 +419,13 @@ fn play_pass(
                     return Ok(Some(ResultCard {
                         mode: game.mode,
                         hits: game.hits,
+                        perfect_hits: game.perfect_hits,
+                        early_hits: game.early_hits,
+                        late_hits: game.late_hits,
                         misses: game.misses,
+                        completed: game.completed,
+                        dropped: game.dropped,
+                        strums: game.strums,
                         timing: game.timing_percent(),
                         failed: game.failed(),
                         eligible: !practiced && !game.failed(),
@@ -305,10 +444,24 @@ fn play_pass(
                 let start = (song_at - 10.).max(begin);
                 let left = notes.partition_point(|n| n.at < start);
                 let right = notes.partition_point(|n| n.at < song_at);
-                let choice = pause_menu(input, now, practice.is_some(), left < right, library)?;
+                let active_game = practice.as_ref().map_or(&game, |d| &d.game);
+                let choice = pause_menu(
+                    input,
+                    PauseView {
+                        song_title,
+                        heading,
+                        now,
+                        total_len: song_len,
+                        game: active_game,
+                        drill: practice.is_some(),
+                        has_notes: left < right,
+                        library,
+                    },
+                    theme,
+                )?;
                 match choice {
                     Choice::Resume => {
-                        if !countdown_solo(input)? {
+                        if !countdown_solo(input, *theme)? {
                             return Ok(None);
                         }
                         input.clear_keys();
@@ -318,13 +471,22 @@ fn play_pass(
                             game.sync_frets(song_at, input.held());
                         }
                     }
+                    Choice::Restart => {
+                        practice = None;
+                        song_at = begin;
+                        game = Game::new(mode, tempo.clone());
+                        game.practice = riff.is_some();
+                        game.fail_enabled = fail_enabled;
+                        practiced = riff.is_some();
+                        input.clear_keys();
+                    }
                     Choice::Retry => {
                         input.clear_keys();
                         practice.as_mut().unwrap().restart();
                     }
                     Choice::Song => {
                         practice = None;
-                        if !countdown_solo(input)? {
+                        if !countdown_solo(input, *theme)? {
                             return Ok(None);
                         }
                         input.clear_keys();
@@ -374,26 +536,134 @@ impl Drill {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Resume,
+    Restart,
     Practice,
     Retry,
     Song,
     Leave,
 }
 
+struct PauseView<'a> {
+    song_title: &'a str,
+    heading: &'a str,
+    now: f64,
+    total_len: f64,
+    game: &'a Game,
+    drill: bool,
+    has_notes: bool,
+    library: bool,
+}
+
+fn format_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".into();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn pause_box_line(
+    out: &mut String,
+    pad: usize,
+    border: &str,
+    ink: &str,
+    reset: &str,
+    inner: usize,
+    content: &str,
+) {
+    let clipped = clip_chars(content, inner);
+    let trail = inner.saturating_sub(clipped.chars().count());
+    let _ = writeln!(
+        out,
+        "{:pad$}{border}│{reset}{ink}{clipped}{:trail$}{reset}{border}│{reset}\x1b[K",
+        "", ""
+    );
+}
+
+fn render_countdown_card(n: usize, theme: Theme, size: (u16, u16), color: bool) -> String {
+    let cols = usize::from(size.0).max(28);
+    let rows = usize::from(size.1);
+    let inner = 26usize;
+    let pad = cols.saturating_sub(inner + 2) / 2;
+    let top_pad = rows.saturating_sub(7) / 2;
+    let stealth = theme.is_stealth();
+    let (border, accent, dim, reset) = if !color {
+        ("", "", "", "")
+    } else if stealth {
+        ("\x1b[90m", "\x1b[1;32m", "\x1b[2m", "\x1b[0m")
+    } else {
+        (
+            theme.power_rail(),
+            theme.particle_ink(),
+            "\x1b[2m",
+            "\x1b[0m",
+        )
+    };
+    let mut out = String::with_capacity(512);
+    out.push_str("\x1b[H");
+    for _ in 0..top_pad {
+        out.push_str("\x1b[K\n");
+    }
+    let title = if stealth { "SYNC" } else { "GET READY" };
+    let dashes = inner.saturating_sub(title.chars().count() + 3);
+    let _ = write!(out, "{:pad$}{border}╭─ {title} ", "");
+    for _ in 0..dashes {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╮{reset}\x1b[K");
+    pause_box_line(&mut out, pad, border, "", reset, inner, "");
+    let label = format!("      Resuming in {n}");
+    pause_box_line(
+        &mut out,
+        pad,
+        border,
+        if color { "\x1b[1;97m" } else { "" },
+        reset,
+        inner,
+        &label,
+    );
+    let dots = match n {
+        3 => "          ● ● ●",
+        2 => "          ● ● ·",
+        _ => "          ● · ·",
+    };
+    pause_box_line(&mut out, pad, border, accent, reset, inner, dots);
+    pause_box_line(&mut out, pad, border, "", reset, inner, "");
+    let _ = write!(out, "{:pad$}{border}╰", "");
+    for _ in 0..inner {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╯{reset}\x1b[K");
+    let _ = write!(
+        out,
+        "{:pad$}   {dim}Esc / Ctrl+C: cancel{reset}\x1b[K\x1b[J",
+        ""
+    );
+    out
+}
+
 /// Short 3-2-1 lead-in before resuming audio so players can prepare their hands.
 /// Returns `Ok(false)` if the player quits during the countdown.
-fn countdown_solo(input: &mut Inputs) -> Result<bool, String> {
+fn countdown_solo(input: &mut Inputs, theme: Theme) -> Result<bool, String> {
+    let color = crate::color_enabled();
     for n in (1..=3).rev() {
+        let card = render_countdown_card(n, theme, input.terminal_size(), color);
         let mut out = io::stdout().lock();
-        write!(
-            out,
-            "\x1b[HRESUMING IN {n}…\x1b[K\nGet ready! (Esc/Ctrl+C cancels)\x1b[K\x1b[J"
-        )
-        .and_then(|()| out.flush())
-        .map_err(|e| e.to_string())?;
+        out.write_all(card.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())?;
         let step_end = Instant::now() + Duration::from_millis(550);
         while Instant::now() < step_end {
             let batch = input
@@ -446,46 +716,183 @@ pub fn countdown_devices(
     Ok(true)
 }
 
+fn render_pause_card(
+    view: &PauseView<'_>,
+    items: &[(String, Option<Choice>)],
+    idx: usize,
+    theme: Theme,
+    size: (u16, u16),
+    color: bool,
+) -> String {
+    let cols = usize::from(size.0).max(52);
+    let rows = usize::from(size.1);
+    let inner = 50usize;
+    let total_w = inner + 2;
+    let pad = cols.saturating_sub(total_w) / 2;
+    let stealth = theme.is_stealth();
+    let (border, accent, sel_ink, dim, reset) = if !color {
+        ("", "", "", "", "")
+    } else if stealth {
+        ("\x1b[90m", "\x1b[1;32m", "\x1b[1;32m", "\x1b[2m", "\x1b[0m")
+    } else {
+        (
+            theme.power_rail(),
+            theme.particle_ink(),
+            "\x1b[1;97m",
+            "\x1b[2m",
+            "\x1b[0m",
+        )
+    };
+
+    let card_h = 9 + items.len();
+    let top_pad = rows.saturating_sub(card_h) / 2;
+    let mut out = String::with_capacity(1536);
+    out.push_str("\x1b[H");
+    for _ in 0..top_pad {
+        out.push_str("\x1b[K\n");
+    }
+
+    // Top border
+    let header_tag = if stealth {
+        "SUSPENDED"
+    } else if view.drill {
+        "PRACTICE PAUSED"
+    } else {
+        "PAUSED"
+    };
+    let dashes = inner.saturating_sub(header_tag.chars().count() + 3);
+    let _ = write!(out, "{:pad$}{border}╭─ {header_tag} ", "");
+    for _ in 0..dashes {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╮{reset}\x1b[K");
+
+    // Song title + track/mode + progress bar + live run stats
+    let title = format!("  {}", clip_chars(view.song_title, inner - 4));
+    pause_box_line(
+        &mut out,
+        pad,
+        border,
+        if color { "\x1b[1;97m" } else { "" },
+        reset,
+        inner,
+        &title,
+    );
+    let sub = format!("  {}", clip_chars(view.heading, inner - 4));
+    pause_box_line(&mut out, pad, border, dim, reset, inner, &sub);
+
+    let pct = (view.now / view.total_len.max(0.01) * 100.0).clamp(0.0, 100.0);
+    let prog = format!(
+        "  {} / {}  [{}] {:>3.0}%",
+        format_mmss(view.now),
+        format_mmss(view.total_len),
+        crate::results::eighth_bar(pct, 22),
+        pct
+    );
+    pause_box_line(&mut out, pad, border, accent, reset, inner, &prog);
+
+    let g = view.game;
+    let acc_str = g
+        .note_accuracy()
+        .map_or_else(|| "—".into(), |a| format!("{a:.1}%"));
+    let stats = format!(
+        "  Score {} · Acc {} · Combo {} · Rock {}%",
+        crate::results::format_commas(g.score),
+        acc_str,
+        g.streak,
+        g.rock.percent()
+    );
+    pause_box_line(&mut out, pad, border, dim, reset, inner, &stats);
+
+    // Divider
+    let _ = write!(out, "{:pad$}{border}├", "");
+    for _ in 0..inner {
+        out.push('─');
+    }
+    let _ = writeln!(out, "┤{reset}\x1b[K");
+
+    // Menu options
+    for (i, (label, _)) in items.iter().enumerate() {
+        let active = i == idx;
+        let line = if active {
+            format!("  ▶ {label}")
+        } else {
+            format!("    {label}")
+        };
+        pause_box_line(
+            &mut out,
+            pad,
+            border,
+            if active { sel_ink } else { "" },
+            reset,
+            inner,
+            &line,
+        );
+    }
+
+    // Bottom border
+    let _ = write!(out, "{:pad$}{border}╰", "");
+    for _ in 0..inner {
+        out.push('─');
+    }
+    let _ = writeln!(out, "╯{reset}\x1b[K");
+
+    // Legend + Controls
+    let legend = if stealth {
+        "▓▓▓ sync   ok link   0x1 opt   ┃ hold"
+    } else {
+        "▄▄▄ strum   ◀◆▶ hopo   ✦✦✦ tap   ┃ hold"
+    };
+    let _ = writeln!(out, "{:pad$}     {dim}{legend}{reset}\x1b[K", "");
+    let _ = write!(
+        out,
+        "{:pad$}  {dim}↑↓/strum: move · Enter/G: choose · Esc/R: resume{reset}\x1b[K\x1b[J",
+        ""
+    );
+    out
+}
+
 fn pause_menu(
     input: &mut Inputs,
-    now: f64,
-    drill: bool,
-    has_notes: bool,
-    library: bool,
+    view: PauseView<'_>,
+    theme: &mut Theme,
 ) -> Result<Choice, String> {
-    let mut items = vec![("Resume", Choice::Resume)];
-    if drill {
-        items.extend([
-            ("Retry riff", Choice::Retry),
-            ("Return to song", Choice::Song),
-        ]);
-    } else if has_notes {
-        items.push(("Practice the last 10 seconds (3 passes)", Choice::Practice));
-    }
-    items.push((
-        if library {
-            "Back to library"
+    let build_items = |t: Theme| -> Vec<(String, Option<Choice>)> {
+        let mut items = vec![("Resume".into(), Some(Choice::Resume))];
+        if view.drill {
+            items.push(("Retry riff".into(), Some(Choice::Retry)));
+            items.push(("Return to song".into(), Some(Choice::Song)));
         } else {
-            "End session"
-        },
-        Choice::Leave,
-    ));
+            items.push(("Restart song".into(), Some(Choice::Restart)));
+            if view.has_notes {
+                items.push((
+                    "Practice last 10 seconds (3 passes)".into(),
+                    Some(Choice::Practice),
+                ));
+            }
+        }
+        items.push((format!("Theme: {}  [V]", t.name()), None));
+        items.push((
+            if view.library {
+                "Back to library".into()
+            } else {
+                "End session".into()
+            },
+            Some(Choice::Leave),
+        ));
+        items
+    };
+
+    let color = crate::color_enabled();
+    let mut items = build_items(*theme);
     let mut idx = 0;
     let mut redraw = true;
-    let mut screen = String::with_capacity(512);
     loop {
         if redraw {
-            screen.clear();
-            let _ = writeln!(screen, "\x1b[HFRETLINE / PAUSED   {now:.2}s\x1b[K\n\x1b[K");
-            for (i, (name, _)) in items.iter().enumerate() {
-                let _ = writeln!(screen, "{} {name}\x1b[K", if i == idx { "▶" } else { " " });
-            }
-            if !drill && !has_notes {
-                screen.push_str("\nNo notes in the last 10 seconds yet.\x1b[K\n");
-            }
-            screen.push_str("\n↑↓/strum: move   Enter/green: choose   Esc/red: resume\x1b[K\x1b[J");
+            let rendered =
+                render_pause_card(&view, &items, idx, *theme, input.terminal_size(), color);
             let mut out = io::stdout().lock();
-            out.write_all(screen.as_bytes())
+            out.write_all(rendered.as_bytes())
                 .and_then(|()| out.flush())
                 .map_err(|e| e.to_string())?;
             redraw = false;
@@ -516,7 +923,19 @@ fn pause_menu(
             match k {
                 KeyCode::Up => idx = (idx + items.len() - 1) % items.len(),
                 KeyCode::Down => idx = (idx + 1) % items.len(),
-                KeyCode::Enter => return Ok(items[idx].1),
+                KeyCode::Char('v' | 'V') => {
+                    *theme = theme.next();
+                    let _ = crate::settings::save_theme(*theme);
+                    items = build_items(*theme);
+                }
+                KeyCode::Enter => {
+                    if let Some(chosen) = items[idx].1 {
+                        return Ok(chosen);
+                    }
+                    *theme = theme.next();
+                    let _ = crate::settings::save_theme(*theme);
+                    items = build_items(*theme);
+                }
                 KeyCode::Esc | KeyCode::Char('p' | 'P') => {
                     return Ok(Choice::Resume);
                 }
@@ -535,16 +954,22 @@ fn segment(
     seg: Segment<'_>,
     mut guitar: Option<&mut Inputs>,
     game: &mut Game,
+    mut recorder: Option<&mut CastRecorder>,
 ) -> Result<Stop, String> {
     let Segment {
         notes,
         heading,
+        song_title,
         start,
         end,
+        theme,
     } = seg;
     let color = crate::color_enabled();
     let rate = scroll_rate()?;
     let mut scratch = BoardBuf::default();
+    let mut record_buf = Vec::new();
+    let mut title_bar = TitleBar::new();
+    let mut title_buf = String::with_capacity(96);
     let mut fallback_size = crossterm::terminal::size().unwrap_or_default();
     let mut size_ticks = 0u32;
     let stop = playback(audio, start, end, |tick| match tick {
@@ -593,25 +1018,50 @@ fn segment(
                 }
                 fallback_size
             };
-            frame(
-                out,
-                &mut scratch,
-                notes,
-                now,
-                heading,
-                guitar.as_ref().map(|g| PlayerHud {
-                    game: &*game,
-                    held: g.held(),
-                    hint: g.hint(),
-                    whammy: g.whammy(),
-                }),
-                HighwayView {
-                    color,
-                    rows_per_second: rate,
-                    columns: columns.into(),
-                    height: height.into(),
-                },
-            )?;
+            title_buf.clear();
+            if theme.is_stealth() {
+                title_buf.push_str("cargo build --release");
+            } else if guitar.is_some() {
+                let _ = write!(
+                    title_buf,
+                    "Fretline — {song_title} · ×{} · {} combo",
+                    game.multiplier(),
+                    game.streak
+                );
+            } else {
+                let _ = write!(title_buf, "Fretline — {song_title} (preview)");
+            }
+            title_bar.set(out, &title_buf)?;
+            let view = HighwayView {
+                color,
+                theme,
+                rows_per_second: rate,
+                columns: columns.into(),
+                height: height.into(),
+            };
+            let hud = guitar.as_ref().map(|g| PlayerHud {
+                game: &*game,
+                held: g.held(),
+                hint: g.hint(),
+                whammy: g.whammy(),
+            });
+            if let Some(rec) = &mut recorder {
+                record_buf.clear();
+                frame(
+                    &mut record_buf,
+                    &mut scratch,
+                    notes,
+                    now,
+                    heading,
+                    hud,
+                    view,
+                )?;
+                rec.record(&record_buf)?;
+                out.write_all(&record_buf)?;
+                out.flush()?;
+            } else {
+                frame(out, &mut scratch, notes, now, heading, hud, view)?;
+            }
             Ok(None)
         }
     })?;
@@ -622,4 +1072,66 @@ fn segment(
         }
     }
     Ok(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_and_countdown_cards_keep_aligned_box_widths() {
+        let mut g = Game::default();
+        g.score = 4375;
+        g.hits = 31;
+        g.streak = 31;
+        let view = PauseView {
+            song_title: "Through the Fire and Flames",
+            heading: "Lead Guitar · Expert · Standard",
+            now: 42.0,
+            total_len: 195.0,
+            game: &g,
+            drill: false,
+            has_notes: true,
+            library: true,
+        };
+        let items = vec![
+            ("Resume".into(), Some(Choice::Resume)),
+            ("Restart song".into(), Some(Choice::Restart)),
+            ("Theme: Synthwave  [V]".into(), None),
+            ("Back to library".into(), Some(Choice::Leave)),
+        ];
+        let pause = render_pause_card(&view, &items, 1, Theme::Synthwave, (80, 24), false);
+        assert!(pause.contains("0:42 / 3:15") && pause.contains("▶ Restart song"));
+        assert!(pause.contains("Score 4,375 · Acc 100.0% · Combo 31"));
+        for line in pause.lines() {
+            let trimmed = line.trim_end_matches("\x1b[K").trim_start();
+            if trimmed.starts_with('╭')
+                || trimmed.starts_with('├')
+                || trimmed.starts_with('│')
+                || trimmed.starts_with('╰')
+            {
+                assert_eq!(
+                    trimmed.chars().count(),
+                    52,
+                    "misaligned pause row: {trimmed:?}"
+                );
+            }
+        }
+
+        for n in 1..=3 {
+            let cd = render_countdown_card(n, Theme::Default, (80, 24), false);
+            assert!(cd.contains(&format!("Resuming in {n}")));
+            for line in cd.lines() {
+                let trimmed = line.trim_end_matches("\x1b[K").trim_start();
+                if trimmed.starts_with('╭') || trimmed.starts_with('│') || trimmed.starts_with('╰')
+                {
+                    assert_eq!(
+                        trimmed.chars().count(),
+                        28,
+                        "misaligned countdown row: {trimmed:?}"
+                    );
+                }
+            }
+        }
+    }
 }

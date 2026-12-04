@@ -1,5 +1,5 @@
 use super::{DIFFICULTIES, Filter, Page, Song};
-use crate::{game::Mode, instrument::Selection};
+use crate::{art::ART_ROWS, game::Mode, instrument::Selection, theme::Theme};
 use crossterm::{
     cursor::Show,
     execute,
@@ -9,7 +9,8 @@ use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint as C, Layout},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
+    text::Line,
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{fmt::Write as _, io};
@@ -44,7 +45,9 @@ pub(super) struct View<'a> {
     pub page: Page,
     pub scanning: bool,
     pub game_mode: Mode,
+    pub theme: Theme,
     pub color: bool,
+    pub art: Option<&'a [Line<'static>]>,
     pub status: &'a str,
 }
 
@@ -104,7 +107,7 @@ impl View<'_> {
             Layout::vertical([C::Length(1), C::Length(3), C::Min(3), C::Length(3)]).areas(area);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let accent = if self.color {
-            bold.fg(Color::Cyan)
+            bold.fg(self.theme.accent_ratatui())
         } else {
             bold
         };
@@ -229,12 +232,26 @@ impl View<'_> {
         if area.width >= 76 {
             let name = selected.map_or("", |s| s.title.as_str());
             let details = selected.map_or_else(String::new, |s| format_details(s, self.game_mode));
-            f.render_widget(
-                Paragraph::new(format!("{name}\n\n{details}"))
-                    .block(Block::bordered().title(" Selected song "))
-                    .wrap(Wrap { trim: true }),
-                detail,
-            );
+            let block = Block::bordered().title(" Selected song ");
+            let inner = block.inner(detail);
+            f.render_widget(block, detail);
+            if let Some(art_lines) = self.art
+                && usize::from(inner.height) >= ART_ROWS + 4
+                && inner.width >= 24
+            {
+                let [art_area, text_area] =
+                    Layout::vertical([C::Length(ART_ROWS as u16 + 1), C::Min(2)]).areas(inner);
+                f.render_widget(Paragraph::new(art_lines.to_vec()), art_area);
+                f.render_widget(
+                    Paragraph::new(format!("{name}\n\n{details}")).wrap(Wrap { trim: true }),
+                    text_area,
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(format!("{name}\n\n{details}")).wrap(Wrap { trim: true }),
+                    inner,
+                );
+            }
         } else {
             let details = selected.map_or_else(String::new, format_compact_details);
             f.render_widget(Paragraph::new(details), detail);

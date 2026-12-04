@@ -8,11 +8,12 @@ New here? [Install Fretline and play your first song](../README.md#play-your-fir
 | --- | --- |
 | `fretline browse [folder\|url]` | Scan a local library (and remember its location) or browse a [song server](../server/README.md). Omit the argument on later runs. |
 | `fretline server [url\|off]` | Show, set, or disable the default song server URL. |
-| `fretline inspect "/path/to/song"` | List charted parts, difficulties, note counts, and audio files without changing the song. |
-| `fretline preview "/path/to/song"` | Play the audio and watch the highway without scoring. |
-| `fretline play "/path/to/song" bass medium` | Play a specific track. Omit the part or difficulty to use the interactive picker where applicable. |
+| `fretline inspect [--json] "/path/to/song"` | List charted parts, difficulties, note counts, and audio files without changing the song (`--json` outputs structured JSON). |
+| `fretline tab "/path/to/song" [part] [diff] [START END]` | Export a chart (or time range in seconds) as horizontal ASCII five-fret tablature. |
+| `fretline preview "/path/to/song"` | Play the audio and watch the highway without scoring. Accepts `--theme` and `--record FILE.cast`. |
+| `fretline play "/path/to/song" bass medium` | Play a specific track. Accepts `--loop`, `--theme`, `--record FILE.cast`, and `--json`. |
 | `fretline calibrate` | Measure and save your timing offset. |
-| `fretline attach --player 2` | Display P2 from a running couch session in another terminal. Input stays on the host. |
+| `fretline attach --player 2 [--addr HOST:PORT]` | Display P2 from a running couch session locally or over SSH/LAN TCP. Input stays on the host. |
 | `fretline --help` / `--version` | Show CLI usage and environment variables, or print the installed version (`-h`, `-V`). |
 
 Direct `play` and `preview` accept `lead`, `bass`, `rhythm`, or `coop`.
@@ -134,7 +135,33 @@ cancels without saving. Recalibrate after switching audio devices.
 | `FRETLINE_OFFSET_MS=40` | Move notes and their scoring windows 40 ms later; a negative value moves them earlier. This won't fix timing drift. |
 | `FRETLINE_SCROLL=25` | Spread the notes apart visually. Range: 8–30 rows/sec; default: 20. Audio speed doesn't change. |
 | `FRETLINE_FPS=30` | Set the redraw target. Range: 15–120; default: 60. You can also save a refresh rate in Settings. |
-| `NO_COLOR=1` | Turn off lane colors while keeping note symbols and text cues (empty `NO_COLOR=""` keeps colors enabled). |
+| `FRETLINE_THEME=synthwave` | Select a color theme (`default`, `crt`, `amber`, `synthwave`, or `stealth`). Also selectable in **Settings → Theme** or via `--theme`. |
+| `FRETLINE_ATTACH_ADDR=127.0.0.1:9876` | Also accept TCP P2 display connections on the couch host (for SSH port forwarding or trusted LAN). |
+| `NO_COLOR=1` | Turn off lane colors and album art while keeping note symbols and text cues (empty `NO_COLOR=""` keeps colors enabled). |
+
+### Terminal-native extras
+
+- **Smooth half-block scrolling & combo sparks:** Notes step in half-cell
+  increments (`▀▀▀`/`▄▄▄`) for 2× vertical resolution, and 4×/8× or Star Power
+  hits emit subtle Braille sparks beside the highway rails.
+- **Themes & Stealth mode:** Switch between `Default`, `CRT Green`,
+  `Amber Monochrome`, `Synthwave`, and `Stealth (htop)` in **Settings → Theme**
+  or via `--theme`.
+- **Asciinema `.cast` replays:** Pass `--record run.cast` to `play` or `preview`
+  to record an asciinema v2 replay you can play back with `asciinema play run.cast`.
+- **Half-block album art:** If a local song folder contains `album.png`,
+  `album.jpg`, or `album.webp` and `ffmpeg` is installed, the library detail
+  panel renders a crisp truecolor thumbnail lazily in the background.
+- **SSH / LAN P2 display:** Launch the couch host with
+  `FRETLINE_ATTACH_ADDR=127.0.0.1:9876 fretline browse`, forward port `9876`
+  over SSH (`ssh -L 9876:127.0.0.1:9876 host`), and connect from another
+  machine or phone (Termux) with `fretline attach --player 2 --addr 127.0.0.1:9876`.
+- **JSON & ASCII tab export:** Pipe `fretline inspect --json` or
+  `fretline play --json` into `jq`, or print any riff with `fretline tab`.
+- **Dynamic window title:** Updates the terminal tab/window title via OSC 0
+  with live song, multiplier, and combo (and restores it on exit).
+- **Dedicated Pi console:** See the [Raspberry Pi appliance guide](pi-appliance.md)
+  to boot a Pi directly into Fretline on `tty1` with no desktop environment.
 
 ## Installation and Raspberry Pi checks
 

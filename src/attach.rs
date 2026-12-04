@@ -1,5 +1,5 @@
-//! Private local display, pull-based: the viewer asks for exactly one frame at
-//! its own size after painting the previous one. Never queue gameplay history.
+//! Private local (or opt-in TCP/SSH-tunneled) P2 display, pull-based:
+//! the viewer asks for one frame at its own size after painting the previous one.
 use crossterm::{
     cursor::{Hide, Show},
     execute,
@@ -9,8 +9,9 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::{
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
+    net::{TcpListener, TcpStream},
     os::{
-        fd::AsFd,
+        fd::{AsFd, BorrowedFd},
         unix::{
             fs::{DirBuilderExt, MetadataExt},
             net::{UnixListener, UnixStream},
@@ -23,6 +24,57 @@ type Size = (u16, u16);
 const LIMIT: usize = 1024 * 1024;
 const WAIT: &[u8] =
     b"\x1b[2J\x1b[HP2 display: waiting for the host. Focus the original terminal to play.";
+
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Stream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+            Self::Tcp(s) => {
+                let _ = s.set_nodelay(true);
+                s.set_nonblocking(nonblocking)
+            }
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl AsFd for Stream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Unix(s) => s.as_fd(),
+            Self::Tcp(s) => s.as_fd(),
+        }
+    }
+}
 
 fn directory() -> io::Result<PathBuf> {
     let uid = fs::metadata("/proc/self")?.uid();
@@ -46,13 +98,14 @@ fn directory() -> io::Result<PathBuf> {
 
 pub struct Host {
     listener: UnixListener,
+    tcp: Option<TcpListener>,
     peer: Option<Peer>,
     path: PathBuf,
     _lock: File,
 }
 
 struct Peer {
-    stream: UnixStream,
+    stream: Stream,
     request: [u8; 4],
     read: usize,
     pending: Option<Size>,
@@ -78,8 +131,18 @@ impl Host {
         }
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
+        // Optional opt-in TCP listener for SSH port-forwarding or trusted LAN P2 display.
+        let tcp = std::env::var("FRETLINE_ATTACH_ADDR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|addr| {
+                let l = TcpListener::bind(addr.trim()).ok()?;
+                l.set_nonblocking(true).ok()?;
+                Some(l)
+            });
         Ok(Self {
             listener,
+            tcp,
             peer: None,
             path,
             _lock: lock,
@@ -87,11 +150,23 @@ impl Host {
     }
 
     fn accept_if_empty(&mut self) {
-        if self.peer.is_none()
-            && let Ok((stream, _)) = self.listener.accept()
-            && stream.set_nonblocking(true).is_ok()
+        if self.peer.is_some() {
+            return;
+        }
+        if let Ok((stream, _)) = self.listener.accept() {
+            let s = Stream::Unix(stream);
+            if s.set_nonblocking(true).is_ok() {
+                self.peer = Some(Peer::new(s));
+                return;
+            }
+        }
+        if let Some(tcp) = &self.tcp
+            && let Ok((stream, _)) = tcp.accept()
         {
-            self.peer = Some(Peer::new(stream));
+            let s = Stream::Tcp(stream);
+            if s.set_nonblocking(true).is_ok() {
+                self.peer = Some(Peer::new(s));
+            }
         }
     }
 
@@ -132,7 +207,7 @@ impl Drop for Host {
 }
 
 impl Peer {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: Stream) -> Self {
         Self {
             stream,
             request: [0; 4],
@@ -264,14 +339,25 @@ impl Drop for ViewerScreen {
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(addr: Option<&str>) -> Result<(), String> {
     if !io::stdout().is_terminal() {
         return Err("attach requires a display terminal".into());
     }
-    let path = directory().map_err(|e| e.to_string())?.join("p2.sock");
-    let mut stream = UnixStream::connect(path).map_err(|e| {
-        format!("No couch display host: choose Couch co-op in the library first ({e}).")
-    })?;
+    let mut stream = if let Some(addr) = addr {
+        let tcp = TcpStream::connect(addr).map_err(|e| {
+            format!(
+                "Cannot connect to couch display at {addr} (start host with FRETLINE_ATTACH_ADDR={addr}): {e}"
+            )
+        })?;
+        let _ = tcp.set_nodelay(true);
+        Stream::Tcp(tcp)
+    } else {
+        let path = directory().map_err(|e| e.to_string())?.join("p2.sock");
+        let unix = UnixStream::connect(path).map_err(|e| {
+            format!("No couch display host: choose Couch co-op in the library first ({e}).")
+        })?;
+        Stream::Unix(unix)
+    };
     let _screen = ViewerScreen::enter().map_err(|e| e.to_string())?;
     let mut frame = Vec::new();
     let mut out = io::stdout().lock();
@@ -325,7 +411,7 @@ mod tests {
     fn peer_pulls_current_frame_only_after_complete_size_request() {
         let (stream, mut client) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut peer = Peer::new(stream);
+        let mut peer = Peer::new(Stream::Unix(stream));
         client.write_all(&[0, 90]).unwrap();
         peer.tick(|_, _| panic!("partial request")).unwrap();
         assert!(!peer.attached);
@@ -350,7 +436,7 @@ mod tests {
         let (stream, mut client) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         client.set_nonblocking(true).unwrap();
-        let mut peer = Peer::new(stream);
+        let mut peer = Peer::new(Stream::Unix(stream));
 
         client.write_all(&[0, 80, 0, 24]).unwrap();
         peer.tick_static(b"wait").unwrap();
@@ -371,5 +457,27 @@ mod tests {
         peer.tick_static(b"done").unwrap();
         client.read_exact(&mut response).unwrap();
         assert_eq!(&response, b"\0\0\0\x04done");
+    }
+
+    #[test]
+    fn tcp_stream_frames_round_trip_for_lan_or_ssh_attach() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stream = Stream::Tcp(server);
+        stream.set_nonblocking(true).unwrap();
+        let mut peer = Peer::new(stream);
+        client.write_all(&[0, 80, 0, 24]).unwrap();
+        // Wait briefly for loopback bytes to arrive.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        peer.tick(|size, out| {
+            assert_eq!(size, (80, 24));
+            out.write_all(b"tcp-ok")
+        })
+        .unwrap();
+        let mut response = [0; 10];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"\0\0\0\x06tcp-ok");
     }
 }

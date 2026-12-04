@@ -2,6 +2,7 @@ pub mod ui;
 
 use crate::{
     DIFFICULTIES, Instrument,
+    art::{is_album_art_filename, load_thumbnail},
     audio::has_playable_audio,
     chart::{Chart, Metadata, SongFiles, scan_chart_from_files},
     clean_text,
@@ -9,12 +10,13 @@ use crate::{
     instrument::{FretMask, Selection},
 };
 use crossterm::event::KeyCode;
+use ratatui::text::Line;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Song {
@@ -23,6 +25,7 @@ struct Song {
     title_lower: String,
     parts: Vec<(Instrument, Vec<usize>)>,
     hash: Option<u64>,
+    art_path: Option<PathBuf>,
     issue: Option<&'static str>,
 }
 
@@ -94,7 +97,12 @@ fn levels(tracks: &crate::Parts) -> Vec<(Instrument, Vec<usize>)> {
         .collect()
 }
 
-fn describe(dir: &Path, files: &SongFiles, audio_names: &[String]) -> Option<Song> {
+fn describe(
+    dir: &Path,
+    files: &SongFiles,
+    audio_names: &[String],
+    art_path: Option<PathBuf>,
+) -> Option<Song> {
     if !files.has_any() {
         return None;
     }
@@ -143,12 +151,13 @@ fn describe(dir: &Path, files: &SongFiles, audio_names: &[String]) -> Option<Son
         title_lower,
         parts,
         hash,
+        art_path,
         issue,
     })
 }
 
 /// Single-`read_dir` directory traversal: discovers chart/INI files, playable audio stems,
-/// and subdirectories in one pass per directory.
+/// album art, and subdirectories in one pass per directory.
 fn scan(root: PathBuf, tx: mpsc::SyncSender<Song>) {
     let mut dirs = vec![root];
     let mut audio_names = Vec::new();
@@ -158,6 +167,7 @@ fn scan(root: PathBuf, tx: mpsc::SyncSender<Song>) {
             continue;
         };
         let mut files = SongFiles::default();
+        let mut art_path = None;
         audio_names.clear();
         children.clear();
         for entry in entries.flatten() {
@@ -170,11 +180,14 @@ fn scan(root: PathBuf, tx: mpsc::SyncSender<Song>) {
             } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
                 && let Ok(name) = entry.file_name().into_string()
             {
+                if art_path.is_none() && is_album_art_filename(&name) {
+                    art_path = Some(path.clone());
+                }
                 files.consider(&name, path);
                 audio_names.push(name);
             }
         }
-        if let Some(song) = describe(&dir, &files, &audio_names)
+        if let Some(song) = describe(&dir, &files, &audio_names, art_path)
             && tx.send(song).is_err()
         {
             return;
@@ -337,6 +350,7 @@ fn load_source(arg: Option<&Path>) -> Result<LoadedSource, String> {
                     source: Source::Remote(e),
                     parts: vec![],
                     hash: None,
+                    art_path: None,
                     issue: None,
                 }
             })
@@ -359,6 +373,93 @@ fn load_source(arg: Option<&Path>) -> Result<LoadedSource, String> {
     }
 }
 
+struct ArtCache {
+    loaded_for: Option<PathBuf>,
+    lines: Option<Vec<Line<'static>>>,
+    pending_path: Option<PathBuf>,
+    pending_since: Instant,
+    in_flight: Option<PathBuf>,
+    rx: mpsc::Receiver<(PathBuf, Option<Vec<Line<'static>>>)>,
+    tx: mpsc::Sender<(PathBuf, Option<Vec<Line<'static>>>)>,
+}
+
+impl ArtCache {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            loaded_for: None,
+            lines: None,
+            pending_path: None,
+            pending_since: Instant::now(),
+            in_flight: None,
+            rx,
+            tx,
+        }
+    }
+
+    fn poll(&mut self, wanted: Option<&Path>) -> bool {
+        let mut changed = false;
+        while let Ok((path, lines)) = self.rx.try_recv() {
+            if self.in_flight.as_deref() == Some(path.as_path()) {
+                self.in_flight = None;
+            }
+            if wanted == Some(path.as_path()) {
+                self.loaded_for = Some(path);
+                self.lines = lines;
+                changed = true;
+            }
+        }
+        match wanted {
+            None => {
+                if self.lines.is_some() || self.loaded_for.is_some() {
+                    self.lines = None;
+                    self.loaded_for = None;
+                    changed = true;
+                }
+                self.pending_path = None;
+            }
+            Some(p) if self.loaded_for.as_deref() == Some(p) => {
+                self.pending_path = None;
+            }
+            Some(p) if self.in_flight.as_deref() == Some(p) => {}
+            Some(p) => {
+                if self.pending_path.as_deref() != Some(p) {
+                    self.pending_path = Some(p.to_owned());
+                    self.pending_since = Instant::now();
+                } else if self.pending_since.elapsed() >= Duration::from_millis(80)
+                    && self.in_flight.is_none()
+                {
+                    let path = p.to_owned();
+                    let tx = self.tx.clone();
+                    self.in_flight = Some(path.clone());
+                    self.pending_path = None;
+                    thread::spawn(move || {
+                        let art = load_thumbnail(&path);
+                        let _ = tx.send((path, art));
+                    });
+                }
+            }
+        }
+        changed
+    }
+
+    fn next_wait(&self) -> Option<Duration> {
+        if self.in_flight.is_some() {
+            Some(Duration::from_millis(25))
+        } else if self.pending_path.is_some() {
+            Some(Duration::from_millis(80).saturating_sub(self.pending_since.elapsed()))
+        } else {
+            None
+        }
+    }
+
+    fn current(&self, wanted: Option<&Path>) -> Option<&[Line<'static>]> {
+        (wanted.is_some() && self.loaded_for.as_deref() == wanted)
+            .then_some(self.lines.as_deref())
+            .flatten()
+    }
+}
+
 pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let LoadedSource {
         mut songs,
@@ -368,6 +469,8 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
     let mut guitar = Inputs::connect().map_err(|e| e.to_string())?;
     let mut ui = ui::Screen::open().map_err(|e| e.to_string())?;
     let mut game_mode = crate::settings::mode()?;
+    let mut theme = crate::settings::theme()?;
+    let mut art_cache = ArtCache::new();
     let mut visible: Vec<_> = (0..songs.len()).collect();
     let mut selected = None;
     let mut filter = Filter::default();
@@ -412,6 +515,16 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 rx = None;
             }
         }
+        let wanted_art = if ui.color {
+            visible
+                .get(cursor)
+                .and_then(|&i| songs[i].art_path.as_deref())
+        } else {
+            None
+        };
+        if art_cache.poll(wanted_art) {
+            redraw = true;
+        }
         if redraw {
             let color = ui.color;
             let view = ui::View {
@@ -422,7 +535,9 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 page,
                 scanning,
                 game_mode,
+                theme,
                 color,
+                art: art_cache.current(wanted_art),
                 status: &status,
             };
             let area = ui
@@ -514,6 +629,7 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                 Action::Settings => {
                     let outcome = crate::settings::menu(&mut guitar)?;
                     game_mode = outcome.mode;
+                    theme = outcome.theme;
                     if guitar.quit {
                         return Ok(());
                     }
@@ -627,8 +743,9 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
                             },
                             &mut guitar,
                         );
-                        // Playback draws outside Ratatui; invalidate its diff buffer.
+                        // Playback draws outside Ratatui; invalidate its diff buffer and sync any mid-song theme change.
                         ui.terminal.clear().map_err(|e| e.to_string())?;
+                        theme = crate::settings::theme().unwrap_or(theme);
                         if guitar.quit {
                             return Ok(());
                         }
@@ -665,8 +782,11 @@ pub fn run(arg: Option<&Path>) -> Result<(), String> {
             }
         }
         if !redraw {
-            // 0 wakeups/sec when idle; poll every 25 ms only while background scanning is active.
-            let wait = scanning.then_some(Duration::from_millis(25));
+            // 0 wakeups/sec when idle; poll briefly only while scanning or decoding art.
+            let mut wait = scanning.then_some(Duration::from_millis(25));
+            if let Some(art_wait) = art_cache.next_wait() {
+                wait = Some(wait.map_or(art_wait, |w| w.min(art_wait)));
+            }
             guitar.wait(wait);
         }
     }
@@ -683,6 +803,7 @@ mod tests {
             title_lower: title.to_lowercase(),
             parts: vec![],
             hash: None,
+            art_path: None,
             issue,
         }
     }
@@ -729,7 +850,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("song.ogg"), b"").unwrap();
         let files = SongFiles::from_dir(dir.path()).unwrap();
-        let song = describe(dir.path(), &files, &["song.ogg".into()]).unwrap();
+        let song = describe(dir.path(), &files, &["song.ogg".into()], None).unwrap();
         assert_eq!(song.title, "Band — Clean");
         assert_eq!(song.issue, None);
         assert_eq!(song.parts, vec![(Instrument::Lead, vec![3])]);

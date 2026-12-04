@@ -1,4 +1,4 @@
-use crate::{game::Mode, input::Inputs, instrument::FretMask};
+use crate::{game::Mode, input::Inputs, instrument::FretMask, theme::Theme};
 use crossterm::event::KeyCode;
 use std::{
     fmt::Write as _,
@@ -77,6 +77,32 @@ fn save_failure(enabled: bool) -> Result<(), String> {
     let root = crate::config_dir().ok_or("No config directory")?;
     crate::atomic_write(&root.join("song_failure"), enabled.to_string().as_bytes())
         .map_err(|e| e.to_string())
+}
+
+fn saved_theme() -> Result<Theme, String> {
+    let Some(root) = crate::config_dir() else {
+        return Ok(Theme::Default);
+    };
+    match fs::read_to_string(root.join("theme")) {
+        Ok(s) => Theme::parse(&s).ok_or_else(|| "Unknown saved theme".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Theme::Default),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn theme() -> Result<Theme, String> {
+    match std::env::var("FRETLINE_THEME") {
+        Ok(raw) => Theme::parse(&raw).ok_or_else(|| {
+            "FRETLINE_THEME must be default, crt, amber, synthwave, or stealth".into()
+        }),
+        Err(std::env::VarError::NotPresent) => saved_theme(),
+        Err(_) => Err("Invalid FRETLINE_THEME".into()),
+    }
+}
+
+pub fn save_theme(next: Theme) -> Result<(), String> {
+    let root = crate::config_dir().ok_or("No config directory")?;
+    crate::atomic_write(&root.join("theme"), next.cli_name().as_bytes()).map_err(|e| e.to_string())
 }
 
 fn controller_menu(inputs: &mut Inputs) -> Result<String, String> {
@@ -288,18 +314,22 @@ fn edit_song_server(inputs: &mut Inputs) -> Result<(String, bool), String> {
 pub struct SettingsOutcome {
     pub server_changed: bool,
     pub mode: Mode,
+    pub theme: Theme,
 }
 
 pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
     let mut rate = saved_fps()?;
     let mut current_mode = mode()?;
+    let mut current_theme = saved_theme()?;
     let mut failure = fail_enabled()?;
     let mut server = crate::remote::saved()?;
     let mut offset = crate::calibrate::saved_offset_ms()?;
     let fps_env = std::env::var_os("FRETLINE_FPS").is_some();
+    let theme_env = std::env::var_os("FRETLINE_THEME").is_some();
     let offset_env = std::env::var("FRETLINE_OFFSET_MS").ok();
     let mut server_changed = false;
 
+    const ITEM_COUNT: usize = 8;
     let mut row = 0usize;
     let mut status = String::new();
     let mut redraw = true;
@@ -311,6 +341,15 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
             let refresh = format!(
                 "Refresh rate: {rate} FPS{}",
                 if fps_env {
+                    " (environment override active)"
+                } else {
+                    ""
+                }
+            );
+            let theme_label = format!(
+                "Theme: {}{}",
+                current_theme.name(),
+                if theme_env {
                     " (environment override active)"
                 } else {
                     ""
@@ -331,6 +370,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
             );
             for (i, label) in [
                 refresh.as_str(),
+                theme_label.as_str(),
                 calibrate_label.as_str(),
                 "Controller mappings",
                 mode_label.as_str(),
@@ -366,29 +406,26 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                 }
             })
             .map_err(|e| e.to_string())?;
-        if inputs.quit {
+        let active_theme = theme().unwrap_or(current_theme);
+        if inputs.quit || batch.start_pressed {
             return Ok(SettingsOutcome {
                 server_changed,
                 mode: current_mode,
+                theme: active_theme,
             });
         }
         if batch.resized {
             redraw = true;
         }
-        if batch.start_pressed {
-            return Ok(SettingsOutcome {
-                server_changed,
-                mode: current_mode,
-            });
-        }
         for k in actions.into_iter().chain(batch.keys) {
             match k {
-                KeyCode::Up => row = (row + 6) % 7,
-                KeyCode::Down => row = (row + 1) % 7,
+                KeyCode::Up => row = (row + ITEM_COUNT - 1) % ITEM_COUNT,
+                KeyCode::Down => row = (row + 1) % ITEM_COUNT,
                 KeyCode::Esc | KeyCode::F(2) => {
                     return Ok(SettingsOutcome {
                         server_changed,
                         mode: current_mode,
+                        theme: theme().unwrap_or(current_theme),
                     });
                 }
                 KeyCode::Enter => match row {
@@ -401,15 +438,20 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                         status = "Refresh rate saved.".into();
                     }
                     1 => {
+                        current_theme = current_theme.next();
+                        save_theme(current_theme)?;
+                        status = format!("Theme set to {}.", current_theme.name());
+                    }
+                    2 => {
                         print!("\x1b[2J\x1b[H");
                         io::stdout().flush().map_err(|e| e.to_string())?;
                         status = crate::calibrate::with_inputs(inputs).unwrap_or_else(|e| e);
                         offset = crate::calibrate::saved_offset_ms().unwrap_or(offset);
                     }
-                    2 => {
+                    3 => {
                         status = controller_menu(inputs)?;
                     }
-                    3 => {
+                    4 => {
                         current_mode = match current_mode {
                             Mode::Standard => Mode::Accuracy,
                             Mode::Accuracy => Mode::Standard,
@@ -417,12 +459,12 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                         save_mode(current_mode)?;
                         status = "Game mode saved.".into();
                     }
-                    4 => {
+                    5 => {
                         failure = !failure;
                         save_failure(failure)?;
                         status = "Song failure setting saved.".into();
                     }
-                    5 => {
+                    6 => {
                         let (msg, changed) = edit_song_server(inputs)?;
                         status = msg;
                         if changed {
@@ -434,6 +476,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
                         return Ok(SettingsOutcome {
                             server_changed,
                             mode: current_mode,
+                            theme: theme().unwrap_or(current_theme),
                         });
                     }
                 },
@@ -445,6 +488,7 @@ pub fn menu(inputs: &mut Inputs) -> Result<SettingsOutcome, String> {
             return Ok(SettingsOutcome {
                 server_changed,
                 mode: current_mode,
+                theme: theme().unwrap_or(current_theme),
             });
         }
         if !redraw {
