@@ -122,7 +122,9 @@ fn write_colored_battle_header(
         "P2".to_string()
     };
 
-    let p1_col = bar_start.saturating_sub(p1_label.chars().count() + 1).max(1);
+    let p1_col = bar_start
+        .saturating_sub(p1_label.chars().count() + 1)
+        .max(1);
     if p1_col > 11 {
         out.write_all(b"\x1b[1;2H\x1b[1;93m\xe2\x9a\x94 BATTLE\x1b[0m")?;
     }
@@ -141,7 +143,11 @@ fn write_colored_battle_header(
     }
 
     let p2_col = bar_start + slots + 1;
-    let p2_ink = if diff == 0 { "\x1b[1;93m" } else { "\x1b[1;95m" };
+    let p2_ink = if diff == 0 {
+        "\x1b[1;93m"
+    } else {
+        "\x1b[1;95m"
+    };
     if p2_col + p2_label.chars().count() <= w {
         write!(out, "\x1b[1;{p2_col}H{p2_ink}{p2_label}\x1b[0m")?;
     }
@@ -472,11 +478,27 @@ fn draw_couch_pause_card(kind: CouchKind, at: f64, (tw, th): (u16, u16), color: 
     }
     let m = " ".repeat(left_pad);
     let _ = writeln!(out, "{m}{bdr}╭{}╮{rst}", "─".repeat(inner));
-    let _ = writeln!(out, "{m}{bdr}│{rst}{hi}{}{rst}{bdr}│{rst}", pad_center(&heading, inner));
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{hi}{}{rst}{bdr}│{rst}",
+        pad_center(&heading, inner)
+    );
     let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
-    let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_center("Enter / Green : Resume", inner));
-    let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_center("Esc   / Red   : Return to Library", inner));
-    let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", pad_center("Both highways need >= 72×12 terminal", inner));
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{}{bdr}│{rst}",
+        pad_center("Enter / Green : Resume", inner)
+    );
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{}{bdr}│{rst}",
+        pad_center("Esc   / Red   : Return to Library", inner)
+    );
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}",
+        pad_center("Both highways need >= 72×12 terminal", inner)
+    );
     let _ = writeln!(out, "{m}{bdr}╰{}╯{rst}", "─".repeat(inner));
     print!("{out}");
 }
@@ -494,7 +516,14 @@ fn draw_couch_results_card(
     let left_pad = w.saturating_sub(inner + 2) / 2;
     let top_pad = h.saturating_sub(14) / 2;
     let (bdr, gold, p1c, p2c, dim, rst) = if color {
-        ("\x1b[96m", "\x1b[1;93m", "\x1b[1;96m", "\x1b[1;95m", "\x1b[90m", "\x1b[0m")
+        (
+            "\x1b[96m",
+            "\x1b[1;93m",
+            "\x1b[1;96m",
+            "\x1b[1;95m",
+            "\x1b[90m",
+            "\x1b[0m",
+        )
     } else {
         ("", "", "", "", "", "")
     };
@@ -504,7 +533,11 @@ fn draw_couch_results_card(
     }
     let m = " ".repeat(left_pad);
     let _ = writeln!(out, "{m}{bdr}╭{}╮{rst}", "─".repeat(inner));
-    let _ = writeln!(out, "{m}{bdr}│{rst}{gold}{}{rst}{bdr}│{rst}", pad_center(banner, inner));
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{gold}{}{rst}{bdr}│{rst}",
+        pad_center(banner, inner)
+    );
     let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
     for (i, p) in players.iter().enumerate() {
         let g = &p.game;
@@ -517,10 +550,18 @@ fn draw_couch_results_card(
             g.hits + g.misses,
             g.best_combo
         );
-        let _ = writeln!(out, "{m}{bdr}│{rst}{pc}{}{rst}{bdr}│{rst}", pad_left(&header, inner));
+        let _ = writeln!(
+            out,
+            "{m}{bdr}│{rst}{pc}{}{rst}{bdr}│{rst}",
+            pad_left(&header, inner)
+        );
         let _ = writeln!(out, "{m}{bdr}│{rst}{}{bdr}│{rst}", pad_left(&stats, inner));
         if i == 0 {
-            let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", " ".repeat(inner));
+            let _ = writeln!(
+                out,
+                "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}",
+                " ".repeat(inner)
+            );
         }
     }
     let _ = writeln!(out, "{m}{bdr}├{}┤{rst}", "─".repeat(inner));
@@ -528,7 +569,11 @@ fn draw_couch_results_card(
         CouchKind::Coop => "Enter/Green or Esc/Red: Library · Band mode (no solo PB)",
         CouchKind::Battle => "Enter/Green or Esc/Red: Library · Battle mode (no solo PB)",
     };
-    let _ = writeln!(out, "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}", pad_center(footer, inner));
+    let _ = writeln!(
+        out,
+        "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}",
+        pad_center(footer, inner)
+    );
     let _ = writeln!(out, "{m}{bdr}╰{}╯{rst}", "─".repeat(inner));
     print!("{out}");
 }

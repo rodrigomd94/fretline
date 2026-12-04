@@ -22,7 +22,7 @@ jobs:
           - name: Linux x86_64
             runner: ubuntu-24.04
           - name: macOS Apple Silicon
-            runner: macos-14
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

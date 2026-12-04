@@ -396,7 +396,10 @@ impl CouchInputs {
         let _ = writeln!(
             buf,
             "{m}{bdr}│{rst}{dim}{}{rst}{bdr}│{rst}\x1b[K",
-            pad_c("Press [B] to switch between Co-op and 1v1 Score Battle", inner)
+            pad_c(
+                "Press [B] to switch between Co-op and 1v1 Score Battle",
+                inner
+            )
         );
         let _ = writeln!(buf, "{m}{bdr}├{}┤{rst}\x1b[K", "─".repeat(inner));
 
@@ -431,8 +434,16 @@ impl CouchInputs {
         };
         let (p1_dev, p1_trk, p1_act) = seat_line(0);
         let (p2_dev, p2_trk, p2_act) = seat_line(1);
-        let p1_hdr = if p1_act { " ● PLAYER 1" } else { "   PLAYER 1" };
-        let p2_hdr = if p2_act { " ● PLAYER 2" } else { "   PLAYER 2" };
+        let p1_hdr = if p1_act {
+            " ● PLAYER 1"
+        } else {
+            "   PLAYER 1"
+        };
+        let p2_hdr = if p2_act {
+            " ● PLAYER 2"
+        } else {
+            "   PLAYER 2"
+        };
         let _ = writeln!(
             buf,
             "{m}{bdr}│{rst} {cyan}{}{rst}{bdr_dim}│{rst}{mag}{}{rst} {bdr}│{rst}\x1b[K",
@@ -482,7 +493,11 @@ impl CouchInputs {
             if remote_connected {
                 let claimed = seats.contains(&REMOTE_SEAT);
                 let row_ink = if claimed { green } else { mag };
-                let tag = if claimed { "✓ claimed" } else { "● connected" };
+                let tag = if claimed {
+                    "✓ claimed"
+                } else {
+                    "● connected"
+                };
                 let line = format!("  Attached P2 (--play)   [{tag}]");
                 let _ = writeln!(
                     buf,
@@ -516,7 +531,10 @@ impl CouchInputs {
             let _ = writeln!(
                 buf,
                 "{m}{bdr}│{rst} {p_ink}{}{rst} {bdr}│{rst}\x1b[K",
-                pad_l(&format!("P{who} · {dev} — Choose track & difficulty"), inner - 2)
+                pad_l(
+                    &format!("P{who} · {dev} — Choose track & difficulty"),
+                    inner - 2
+                )
             );
             let _ = writeln!(buf, "{m}{bdr}│{rst}{}{bdr}│{rst}\x1b[K", " ".repeat(inner));
             let height = h.saturating_sub(14).clamp(4, 10);

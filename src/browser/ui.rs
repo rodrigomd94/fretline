@@ -278,18 +278,20 @@ impl View<'_> {
             Style::default()
         };
         f.render_widget(
-            Paragraph::new(query).style(query_style).block(rounded_block(
-                if self.filter.editing {
-                    " Search · typing "
-                } else {
-                    " Search "
-                },
-                if self.filter.editing {
-                    accent
-                } else {
-                    muted_border
-                },
-            )),
+            Paragraph::new(query)
+                .style(query_style)
+                .block(rounded_block(
+                    if self.filter.editing {
+                        " Search · typing "
+                    } else {
+                        " Search "
+                    },
+                    if self.filter.editing {
+                        accent
+                    } else {
+                        muted_border
+                    },
+                )),
             search,
         );
 
@@ -578,6 +580,9 @@ impl View<'_> {
                 Span::styled(": setlist", dim),
             ]),
         ];
-        f.render_widget(Paragraph::new(footer_lines).wrap(Wrap { trim: true }), footer);
+        f.render_widget(
+            Paragraph::new(footer_lines).wrap(Wrap { trim: true }),
+            footer,
+        );
     }
 }
